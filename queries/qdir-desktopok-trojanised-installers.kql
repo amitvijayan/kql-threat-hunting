@@ -1,0 +1,171 @@
+// ============================================================================
+
+// Hunt: trojanised Q-Dir and DesktopOK installers deliver a Python RAT
+//   (SoftwareOK official-site supply-chain compromise, ASEC Nov 26, 2026)
+
+// MITRE ATT&CK: T1195.002 (Supply Chain Compromise: Compromise Software
+//   Supply Chain), T1053.005 (Scheduled Task), T1059.006 (Python),
+//   T1071.001 (Web Protocols), T1518.001 (Security Software Discovery),
+//   T1036.005 (Masquerading: Match Legitimate Name or Location)
+
+// Data: Microsoft Defender - DeviceProcessEvents, DeviceNetworkEvents.
+//   Defender has no installer-hash table, so the SHA-256 check ASEC
+//   published is a manual step: compare any downloaded Q-Dir/DesktopOK
+//   installer against the hashes on the official download page.
+
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-november-29-2026.html
+
+// Logic: installers for the free Windows utilities Q-Dir and DesktopOK,
+//   distributed through the developer SoftwareOK's official website, were
+//   tampered with to deliver a Python-based remote access trojan. The
+//   poisoned builds run the legitimate application while quietly fetching
+//   two payloads from an external server - the legitimate 7-Zip tool and a
+//   package containing the Python RAT and a Python runtime - then extract
+//   and run the RAT. It phones home to a command-and-control server and
+//   can execute shell commands and Python code, transfer files, capture
+//   screenshots and collect system information, including the security
+//   products active on the device. It persists through a scheduled task
+//   that impersonates Microsoft Edge, and it enumerates running processes
+//   against a list of 1,206 security products (AhnLab, CrowdStrike,
+//   Malwarebytes and others) to evade detection. Poisoned versions: Q-Dir
+//   12.83.0.0, 12.84.0.0 and 12.85.0.0; DesktopOK 12.82.0.0 and 12.85.0.0.
+//   The installers were digitally signed using a certificate issued to the
+//   legitimate developer, and the malicious files reached users both
+//   through fresh downloads and through the built-in update feature of
+//   legitimately installed copies. ASEC confirmed the tampering by hash
+//   discrepancies and published SHA-256 hashes; no hashes or C2 domains
+//   are reproduced here, so hunt on version and behaviour, not on IoCs.
+//   Caveats, all from the disclosure: not every copy of a listed version
+//   is infected, so a listed version alone does not prove compromise -
+//   and an unlisted version does not prove safety, so treat any recent
+//   install or update as potentially compromised until checked. Simply
+//   uninstalling and reinstalling the tools does not remove the RAT. How
+//   the installers were replaced, and how long the malicious versions
+//   were distributed, are unknown; no threat actor has been attributed
+//   (Chinese-language comments in the malware source are an indicator
+//   about the development environment, not an attribution). Variant 1
+//   hunts the poisoned versions. Variant 2 hunts Python spawned by the
+//   installers or their updater. Variant 3 hunts the Edge-impersonating
+//   scheduled task. Variant 4 hunts the 7-Zip fetch and the dropped
+//   Python runtime. Variant 5 hunts the RAT's behaviour: security-product
+//   enumeration and outbound connections from Python.
+
+// ============================================================================
+
+
+// -- Variant 1: poisoned Q-Dir / DesktopOK versions running --
+
+// A listed version is a lead, not a verdict: ASEC says not every copy of
+// a listed version is infected. Correlate any hit with Variants 2-5
+// before calling it a compromise, and do not clear an unlisted version
+// on version alone.
+
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where (FileName =~ "Q-Dir.exe" and ProcessVersion in ("12.83.0.0", "12.84.0.0", "12.85.0.0"))
+    or (FileName =~ "DesktopOK.exe" and ProcessVersion in ("12.82.0.0", "12.85.0.0"))
+| project TimeGenerated, DeviceName, FileName, ProcessVersion, FolderPath, SHA256, ProcessCommandLine, InitiatingProcessFileName, AccountName
+| order by TimeGenerated desc
+
+
+// -- Variant 2: Python spawned by Q-Dir or DesktopOK --
+
+// The malicious installer runs the legitimate application, then fetches
+// and runs the Python RAT. Python launched by either utility - including
+// via the built-in update feature - has no legitimate reason to exist.
+
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where FileName in~ ("python.exe", "pythonw.exe")
+| where InitiatingProcessFileName in~ ("Q-Dir.exe", "DesktopOK.exe")
+| project TimeGenerated, DeviceName, FileName, FolderPath, ProcessCommandLine, InitiatingProcessFileName, InitiatingProcessCommandLine, AccountName
+| order by TimeGenerated desc
+
+
+// -- Variant 3a: scheduled-task creation invoking Python or an Edge-like name --
+
+// The RAT persists as a scheduled task impersonating Microsoft Edge.
+// schtasks.exe /create is the loudest creation signal; filter on Python
+// or an Edge-like task name to cut the noise of legitimate tasks.
+
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where FileName =~ "schtasks.exe"
+| where ProcessCommandLine has "/create"
+| where ProcessCommandLine has_any (dynamic(["python.exe", "pythonw.exe", ".py", "Edge", "MicrosoftEdge"]))
+| project TimeGenerated, DeviceName, ProcessCommandLine, InitiatingProcessFileName, AccountName
+| order by TimeGenerated desc
+
+
+// -- Variant 3b: Python running under the Task Scheduler engine --
+
+// A scheduled task's payload runs under taskeng.exe. Python with that
+// parent, outside a known automation baseline, is the RAT's persistence
+// firing. Baseline your legitimate scheduled Python jobs first.
+
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where FileName in~ ("python.exe", "pythonw.exe")
+| where InitiatingProcessFileName =~ "taskeng.exe"
+| project TimeGenerated, DeviceName, FileName, FolderPath, ProcessCommandLine, AccountName
+| order by TimeGenerated desc
+
+
+// -- Variant 4a: 7-Zip spawned by Q-Dir or DesktopOK --
+
+// The malicious installer fetches the legitimate 7-Zip tool as one of
+// its two payloads. Neither utility has a legitimate reason to launch
+// 7-Zip.
+
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where FileName in~ ("7z.exe", "7za.exe", "7zg.exe")
+| where InitiatingProcessFileName in~ ("Q-Dir.exe", "DesktopOK.exe")
+| project TimeGenerated, DeviceName, FileName, ProcessCommandLine, InitiatingProcessFileName, AccountName
+| order by TimeGenerated desc
+
+
+// -- Variant 4b: Python running from a user-writable path --
+
+// The RAT ships with its own Python runtime, dropped outside the normal
+// Python install locations. A python.exe under AppData, Temp,
+// ProgramData or Users\Public is the dropped runtime until proven
+// otherwise. Exclude your known portable-Python baselines.
+
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where FileName in~ ("python.exe", "pythonw.exe")
+| where FolderPath has_any (dynamic([@"\AppData\", @"\Temp\", @"\ProgramData\", @"\Users\Public\"]))
+| project TimeGenerated, DeviceName, FileName, FolderPath, ProcessCommandLine, InitiatingProcessFileName, AccountName
+| order by TimeGenerated desc
+
+
+// -- Variant 5a: Python enumerating processes or spawning shells --
+
+// The RAT enumerates running processes against its list of 1,206
+// security products. Python spawning tasklist, wmic, or a shell is the
+// observable half of that check - the in-process enumeration itself
+// leaves no process event, so treat this as a supporting signal.
+
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where InitiatingProcessFileName in~ ("python.exe", "pythonw.exe")
+| where FileName in~ ("tasklist.exe", "wmic.exe", "powershell.exe", "cmd.exe", "net.exe", "whoami.exe")
+| project TimeGenerated, DeviceName, FileName, ProcessCommandLine, InitiatingProcessFileName, InitiatingProcessCommandLine, AccountName
+| order by TimeGenerated desc
+
+
+// -- Variant 5b: outbound connections from Python --
+
+// The RAT phones home to its C2 server. Python making outbound
+// connections to public IPs is unusual on most desktops; one
+// first-seen destination from a host flagged by Variants 1-4 is
+// worth a look. No C2 domains or IPs were published, so this hunts
+// the behaviour, not a known address.
+
+DeviceNetworkEvents
+| where TimeGenerated > ago(14d)
+| where InitiatingProcessFileName in~ ("python.exe", "pythonw.exe")
+| where RemoteIPType == "Public"
+| summarize ConnectionCount = count(), UniquePorts = dcount(RemotePort), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated) by DeviceName, RemoteIP, InitiatingProcessFileName
+| order by ConnectionCount desc
