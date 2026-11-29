@@ -1,0 +1,145 @@
+# ============================================================================
+# Hunt: trojanised Q-Dir and DesktopOK installers deliver a Python RAT
+#   (SoftwareOK official-site supply-chain compromise, ASEC Nov 26, 2026)
+# MITRE ATT&CK: T1195.002, T1053.005, T1059.006, T1071.001, T1518.001,
+#   T1036.005
+# Data: Sysmon process/network events (EventCode 1/3), Windows Security
+#   4698 scheduled-task creation. Substitute your own index and sourcetype.
+#   Sysmon process-creation events do not carry the file version, so
+#   Variant 1 lists the executables - check the version against the
+#   poisoned list (Q-Dir 12.83.0.0/12.84.0.0/12.85.0.0; DesktopOK
+#   12.82.0.0/12.85.0.0) in your asset inventory, and compare any
+#   downloaded installer against the SHA-256 hashes ASEC published.
+# Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-november-29-2026.html
+# Logic: installers for the free Windows utilities Q-Dir and DesktopOK,
+#   distributed through the developer SoftwareOK's official website, were
+#   tampered with to deliver a Python-based remote access trojan. The
+#   poisoned builds run the legitimate application while quietly fetching
+#   two payloads from an external server - the legitimate 7-Zip tool and a
+#   package containing the Python RAT and a Python runtime - then extract
+#   and run the RAT. It phones home to a command-and-control server and
+#   can execute shell commands and Python code, transfer files, capture
+#   screenshots and collect system information, including the security
+#   products active on the device. It persists through a scheduled task
+#   that impersonates Microsoft Edge, and it enumerates running processes
+#   against a list of 1,206 security products (AhnLab, CrowdStrike,
+#   Malwarebytes and others) to evade detection. The installers were
+#   digitally signed using a certificate issued to the legitimate
+#   developer, and the malicious files reached users both through fresh
+#   downloads and through the built-in update feature of legitimately
+#   installed copies. No hashes or C2 domains are reproduced here, so hunt
+#   on version and behaviour, not on IoCs. Caveats, all from the
+#   disclosure: not every copy of a listed version is infected, so a listed
+#   version alone does not prove compromise - and an unlisted version does
+#   not prove safety, so treat any recent install or update as potentially
+#   compromised until checked. Simply uninstalling and reinstalling the
+#   tools does not remove the RAT. How the installers were replaced, and
+#   how long the malicious versions were distributed, are unknown; no
+#   threat actor has been attributed.
+# ============================================================================
+
+
+# -- Variant 1: Q-Dir / DesktopOK executions --
+
+# A listed version is a lead, not a verdict: ASEC says not every copy of
+# a listed version is infected. Correlate any hit with Variants 2-5
+# before calling it a compromise, and do not clear an unlisted version
+# on version alone. Check the version in your asset inventory.
+
+index=os sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1 earliest=-14d
+| search (Image="*Q-Dir.exe" OR Image="*DesktopOK.exe")
+| table _time, host, Image, CommandLine, ParentImage, User
+| sort - _time
+
+
+# -- Variant 2: Python spawned by Q-Dir or DesktopOK --
+
+# The malicious installer runs the legitimate application, then fetches
+# and runs the Python RAT. Python launched by either utility - including
+# via the built-in update feature - has no legitimate reason to exist.
+
+index=os sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1 earliest=-14d
+| search (Image="*python.exe" OR Image="*pythonw.exe") (ParentImage="*Q-Dir.exe" OR ParentImage="*DesktopOK.exe")
+| table _time, host, Image, CommandLine, ParentImage, ParentCommandLine, User
+| sort - _time
+
+
+# -- Variant 3a: scheduled-task creation invoking Python or an Edge-like name --
+
+# The RAT persists as a scheduled task impersonating Microsoft Edge.
+# EventCode 4698 fires when a task is created; filter on Python in the
+# task command or an Edge-like task name to cut the noise.
+
+index=wineventlog EventCode=4698 earliest=-14d
+| rex field=_raw "TaskName:\\s+(?<task_name>\\S+)"
+| rex field=_raw "Task Content:\\s*(?<task_xml>[\\s\\S]*)"
+| rex field=task_xml "<Command>(?<task_command>.*?)</Command>"
+| where like(task_name, "%Edge%") OR like(task_command, "%python%") OR like(task_command, "%.py%")
+| table _time, host, user, task_name, task_command
+
+
+# -- Variant 3b: Python running under the Task Scheduler engine --
+
+# A scheduled task's payload runs under taskeng.exe. Python with that
+# parent, outside a known automation baseline, is the RAT's persistence
+# firing. Baseline your legitimate scheduled Python jobs first.
+
+index=os sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1 earliest=-14d
+| search (Image="*python.exe" OR Image="*pythonw.exe") ParentImage="*taskeng.exe"
+| table _time, host, Image, CommandLine, ParentImage, User
+| sort - _time
+
+
+# -- Variant 4a: 7-Zip spawned by Q-Dir or DesktopOK --
+
+# The malicious installer fetches the legitimate 7-Zip tool as one of
+# its two payloads. Neither utility has a legitimate reason to launch
+# 7-Zip.
+
+index=os sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1 earliest=-14d
+| search (Image="*7z.exe" OR Image="*7za.exe" OR Image="*7zg.exe") (ParentImage="*Q-Dir.exe" OR ParentImage="*DesktopOK.exe")
+| table _time, host, Image, CommandLine, ParentImage, User
+| sort - _time
+
+
+# -- Variant 4b: Python running from a user-writable path --
+
+# The RAT ships with its own Python runtime, dropped outside the normal
+# Python install locations. A python.exe under AppData, Temp,
+# ProgramData or Users\Public is the dropped runtime until proven
+# otherwise. Substring matches are used here on purpose - tighten to
+# exact paths for your environment and exclude known portable-Python
+# baselines.
+
+index=os sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1 earliest=-14d
+| search (Image="*python.exe" OR Image="*pythonw.exe") (Image="*AppData*" OR Image="*Temp*" OR Image="*ProgramData*" OR Image="*Public*")
+| table _time, host, Image, CommandLine, ParentImage, User
+| sort - _time
+
+
+# -- Variant 5a: Python enumerating processes or spawning shells --
+
+# The RAT enumerates running processes against its list of 1,206
+# security products. Python spawning tasklist, wmic, or a shell is the
+# observable half of that check - the in-process enumeration itself
+# leaves no process event, so treat this as a supporting signal.
+
+index=os sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1 earliest=-14d
+| search (ParentImage="*python.exe" OR ParentImage="*pythonw.exe") (Image="*tasklist.exe" OR Image="*wmic.exe" OR Image="*powershell.exe" OR Image="*cmd.exe" OR Image="*net.exe" OR Image="*whoami.exe")
+| table _time, host, Image, CommandLine, ParentImage, ParentCommandLine, User
+| sort - _time
+
+
+# -- Variant 5b: outbound connections from Python --
+
+# The RAT phones home to its C2 server. Python making outbound
+# connections to public IPs is unusual on most desktops; one
+# first-seen destination from a host flagged by Variants 1-4 is
+# worth a look. No C2 domains or IPs were published, so this hunts
+# the behaviour, not a known address.
+
+index=os sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=3 earliest=-14d
+| search (Image="*python.exe" OR Image="*pythonw.exe")
+| search NOT DestinationIp IN (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
+| stats count AS connections, dc(DestinationPort) AS unique_ports, earliest(_time) AS first_seen, latest(_time) AS last_seen by host, DestinationIp, Image
+| sort - connections
