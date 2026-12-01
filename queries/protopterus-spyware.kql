@@ -1,0 +1,133 @@
+// ============================================================================
+// Hunt: Protopterus Windows spyware (Access Now / Citizen Lab / Qurium)
+// MITRE ATT&CK: T1204.002 (Malicious File), T1059.005 (Visual Basic),
+//              T1059.001 (PowerShell), T1218 (System Binary Proxy
+//              Execution - pcalua.exe), T1547.001 (Registry Run Keys /
+//              RunOnce), T1071.001 (Web Protocols), T1056.001 (Keylogging),
+//              T1113 (Screen Capture), T1115 (Clipboard Data),
+//              T1518.001 (Security Software Discovery)
+// Data: Microsoft Defender - DeviceProcessEvents, DeviceNetworkEvents,
+//       DeviceFileEvents, DeviceRegistryEvents
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-1-2026.html
+// Logic: Protopterus is a previously undocumented C++ spyware and
+// information stealer delivered by spear-phishing to family members and
+// colleagues of imprisoned Azerbaijani dissidents (campaign observed
+// November 2025 - March 2026). Lures impersonated the European Endowment
+// for Democracy (fake Proton Mail account, malicious shortened URL, RAR
+// archive) and the Committee to Protect Journalists (bogus Facebook
+// profile "Ali Iskandarli" claiming to act for "Alexia Branu", plus a
+// WhatsApp message), leading to a ZIP file. The chain runs through the
+// hacked website of the Caucasus branch of CARE International, where a
+// Visual Basic Script downloader retrieves a PowerShell script that
+// delivers previewer.exe - run through pcalua.exe, a legitimate Windows
+// binary. The implant profiles the system, logs keystrokes, captures
+// screenshots, harvests clipboard content, makes audio recordings and
+// executes files and commands from its server. It talks to
+// m.needtowatchthelist[.]com, persists through a Windows RunOnce
+// registry key, scans for analysis tools (IDA Pro, Wireshark) and deletes
+// itself after 2.5 hours - or immediately if analysis tools are
+// detected. Attribution is assessed, not proven: "most likely associated
+// with an actor that is either part of or takes at least some direction
+// from the Azerbaijani government." No victim count is established - the
+// KharCenter staff who received the email did not open the attachment -
+// so hunt the chain and the published indicators, not a victim list.
+// The pcalua.exe -> previewer.exe link is the sharpest single signal:
+// pcalua.exe (Program Compatibility Assistant) is almost never a parent
+// of a freshly dropped executable on a normal workstation.
+// ============================================================================
+
+// -- Variant 1: pcalua.exe launching previewer.exe --
+// The delivery chain ends with previewer.exe executed through
+// pcalua.exe. Either half alone is worth a look; the pair together is
+// the campaign's fingerprint. Also flag pcalua.exe launching any other
+// executable from a user-writable path, in case the payload name changes.
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| where InitiatingProcessFileName =~ "pcalua.exe"
+| extend Suspicion = case(FileName =~ "previewer.exe", "previewer.exe via pcalua - campaign fingerprint",
+                          FolderPath has @"\Users\" or FolderPath has @"\Temp\" or FolderPath has @"\Downloads\" or FolderPath has @"\AppData\", "pcalua.exe launching executable from user-writable path",
+                          "pcalua.exe launching executable")
+| project Timestamp, DeviceName, AccountName, FileName, FolderPath,
+          ProcessCommandLine, InitiatingProcessCommandLine, Suspicion
+| sort by Timestamp desc
+
+// -- Variant 2: VBS downloader handing off to PowerShell --
+// A Visual Basic Script (wscript.exe / cscript.exe) is the payload
+// downloader; it retrieves a PowerShell script that delivers the
+// executable. Script hosts spawning PowerShell with download or
+// in-memory execution keywords is the behaviour to hunt, whatever the
+// file names are.
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| where InitiatingProcessFileName in~ ("wscript.exe", "cscript.exe")
+| where FileName in~ ("powershell.exe", "pwsh.exe")
+| where ProcessCommandLine has_any ("Invoke-WebRequest", "Invoke-Expression", "DownloadString",
+                                    "DownloadFile", "IEX", "iex", "Net.WebClient",
+                                    "Start-BitsTransfer", "curl", "wget", "-enc", "-EncodedCommand",
+                                    "FromBase64String", "Bypass", "Hidden")
+    or InitiatingProcessCommandLine endswith ".vbs"
+| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine,
+          InitiatingProcessFileName, InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// -- Variant 3: connections to the Protopterus C2 domain --
+// The implant communicates with m.needtowatchthelist[.]com. Any
+// connection to it from any process is a hit; previewer.exe or
+// PowerShell making it is a confirmed infection. Hunt the bare domain
+// and any subdomain of it.
+DeviceNetworkEvents
+| where Timestamp > ago(30d)
+| where RemoteUrl has "needtowatchthelist.com"
+| extend Suspicion = case(InitiatingProcessFileName =~ "previewer.exe", "previewer.exe to C2 - confirmed implant",
+                          InitiatingProcessFileName in~ ("powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe"), "script host to C2",
+                          "unknown process to C2")
+| project Timestamp, DeviceName, AccountName, RemoteUrl, RemoteIP, RemotePort,
+          InitiatingProcessFileName, InitiatingProcessCommandLine, Suspicion
+| sort by Timestamp desc
+
+// -- Variant 4: RunOnce persistence for the implant --
+// Protopterus persists through a Windows RunOnce registry key. Hunt
+// RunOnce writes whose value data points at previewer.exe - and, more
+// broadly, RunOnce writes pointing at executables in user-writable
+// paths, since the value name is not published.
+DeviceRegistryEvents
+| where Timestamp > ago(30d)
+| where ActionType =~ "RegistryValueSet"
+| where RegistryKey has "RunOnce"
+| extend Suspicion = case(RegistryValueData has "previewer.exe", "RunOnce pointing at previewer.exe - campaign persistence",
+                          RegistryValueData has_any (@"\Users\", @"\Temp\", @"\Downloads\", @"\AppData\"), "RunOnce pointing at user-writable path",
+                          "RunOnce write")
+| where Suspicion startswith "RunOnce pointing"
+| project Timestamp, DeviceName, AccountName, RegistryKey, RegistryValueName,
+          RegistryValueData, InitiatingProcessFileName, Suspicion
+| sort by Timestamp desc
+
+// -- Variant 5: previewer.exe anywhere + anti-analysis probing --
+// (a) The implant binary by name across process, file and network
+// telemetry: any sighting is worth triaging, since the name is not a
+// legitimate Windows component. (b) Protopterus scans the system for
+// analysis tools (IDA Pro, Wireshark) and self-destructs if it finds
+// them, so a process enumerating or opening those tools' binaries
+// shortly before a suspicious file deletion is supporting evidence.
+// Run (a) and (b) as two queries; (b) alone is weak, (a) is the anchor.
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| where FileName =~ "previewer.exe" or ProcessCommandLine has "previewer.exe"
+| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine,
+          InitiatingProcessFileName, InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// -- Variant 5b: processes probing for IDA Pro / Wireshark --
+// Any process other than the analysis tools themselves touching their
+// binaries or install paths is the implant checking whether it is being
+// watched. Corroborate with Variants 1, 3 or 5a; on its own this is
+// weak signal.
+DeviceFileEvents
+| where Timestamp > ago(30d)
+| where FileName has_any ("ida", "wireshark")
+    or FolderPath has_any ("ida", "wireshark")
+| where InitiatingProcessFileName !in~ ("ida.exe", "ida64.exe", "wireshark.exe", "dumpcap.exe", "tshark.exe")
+| where ActionType in~ ("FileCreated", "FileModified", "FileOpened", "FileDeleted")
+| project Timestamp, DeviceName, AccountName, ActionType, FileName, FolderPath,
+          InitiatingProcessFileName
+| sort by Timestamp desc
