@@ -1,0 +1,90 @@
+// Splunk SPL equivalents for the KQL hunting queries.
+// Feed it Sysmon process-creation, network-connection, file-creation and
+// registry events (index=os shown here). Replace the index names with
+// your own. Same logic, same write-up.
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-1-2026.html
+
+// -- Variant 1: pcalua.exe launching previewer.exe --
+// The delivery chain ends with previewer.exe executed through
+// pcalua.exe, a legitimate Windows binary. Either half alone is worth a
+// look; the pair together is the campaign's fingerprint. Also flag
+// pcalua.exe launching any other executable from a user-writable path.
+index=os (sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+    OR sourcetype="linux:sysmon") EventCode=1 earliest=-30d
+| search ParentImage="*pcalua.exe"
+| eval suspicion=case(match(Image, "(?i)previewer\\.exe$"), "previewer.exe via pcalua - campaign fingerprint",
+                      match(Image, "(?i)\\\\Users\\\\|\\\\Temp\\\\|\\\\Downloads\\\\|\\\\AppData\\\\"), "pcalua.exe launching executable from user-writable path",
+                      1=1, "pcalua.exe launching executable")
+| table _time, host, user, ParentImage, ParentCommandLine, Image, CommandLine, suspicion
+| sort - _time
+
+// -- Variant 2: VBS downloader handing off to PowerShell --
+// A Visual Basic Script (wscript.exe / cscript.exe) downloads a
+// PowerShell script that delivers the executable. Hunt script hosts
+// spawning PowerShell with download or in-memory execution keywords.
+index=os (sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+    OR sourcetype="linux:sysmon") EventCode=1 earliest=-30d
+| search (ParentImage="*wscript.exe" OR ParentImage="*cscript.exe")
+    (Image="*powershell.exe" OR Image="*pwsh.exe")
+| search (CommandLine="*Invoke-WebRequest*" OR CommandLine="*Invoke-Expression*"
+    OR CommandLine="*DownloadString*" OR CommandLine="*DownloadFile*"
+    OR CommandLine="*IEX*" OR CommandLine="*Net.WebClient*"
+    OR CommandLine="*Start-BitsTransfer*" OR CommandLine="*curl*"
+    OR CommandLine="*wget*" OR CommandLine="*-enc*"
+    OR CommandLine="*EncodedCommand*" OR CommandLine="*FromBase64String*"
+    OR CommandLine="*Bypass*" OR CommandLine="*Hidden*"
+    OR ParentCommandLine="*.vbs*")
+| table _time, host, user, ParentImage, ParentCommandLine, Image, CommandLine
+| sort - _time
+
+// -- Variant 3: connections to the Protopterus C2 domain --
+// The implant communicates with m.needtowatchthelist[.]com. Any
+// connection to it from any process is a hit; previewer.exe or
+// PowerShell making it is a confirmed infection.
+index=os (sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+    OR sourcetype="linux:sysmon") EventCode=3 earliest=-30d
+| search DestinationHostname="*needtowatchthelist.com"
+| eval suspicion=case(match(Image, "(?i)previewer\\.exe$"), "previewer.exe to C2 - confirmed implant",
+                      match(Image, "(?i)powershell\\.exe$|pwsh\\.exe$|wscript\\.exe$|cscript\\.exe$"), "script host to C2",
+                      1=1, "unknown process to C2")
+| table _time, host, user, DestinationHostname, DestinationIp, DestinationPort, Image, suspicion
+| sort - _time
+
+// -- Variant 4: RunOnce persistence for the implant --
+// Protopterus persists through a Windows RunOnce registry key. Hunt
+// RunOnce writes whose value data points at previewer.exe - and, more
+// broadly, RunOnce writes pointing at executables in user-writable
+// paths, since the value name is not published.
+index=os (sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+    OR sourcetype="linux:sysmon") (EventCode=12 OR EventCode=13 OR EventCode=14) earliest=-30d
+| search TargetObject="*\\RunOnce*"
+| eval suspicion=case(match(Details, "(?i)previewer\\.exe"), "RunOnce pointing at previewer.exe - campaign persistence",
+                      match(Details, "(?i)\\\\Users\\\\|\\\\Temp\\\\|\\\\Downloads\\\\|\\\\AppData\\\\"), "RunOnce pointing at user-writable path",
+                      1=1, "RunOnce write")
+| search suspicion="RunOnce pointing*"
+| table _time, host, user, EventCode, TargetObject, Details, Image, suspicion
+| sort - _time
+
+// -- Variant 5: previewer.exe anywhere in process and file telemetry --
+// The implant binary by name: any sighting is worth triaging, since the
+// name is not a legitimate Windows component. Process creation plus
+// file creation (including the self-delete after 2.5 hours, EventCode
+// 23) in one view.
+index=os (sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+    OR sourcetype="linux:sysmon") (EventCode=1 OR EventCode=11 OR EventCode=23) earliest=-30d
+| search (Image="*previewer.exe" OR TargetFilename="*previewer.exe")
+| table _time, host, user, EventCode, Image, CommandLine, TargetFilename
+| sort - _time
+
+// -- Variant 6: anti-analysis probing before self-destruct --
+// Protopterus scans for IDA Pro and Wireshark and deletes itself if it
+// finds them. A process enumerating those tools' binaries, followed by
+// a suspicious file deletion, is supporting evidence. Weak alone -
+// corroborate with Variants 1, 3 or 5.
+index=os (sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational"
+    OR sourcetype="linux:sysmon") EventCode=1 earliest=-30d
+| search (CommandLine="*ida*.exe*" OR CommandLine="*wireshark*"
+    OR Image="*ida*.exe" OR Image="*wireshark*")
+| search NOT (Image="*ida*.exe" OR Image="*wireshark*")
+| table _time, host, user, Image, CommandLine, ParentImage
+| sort - _time
