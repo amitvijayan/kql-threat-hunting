@@ -1,0 +1,122 @@
+// Splunk SPL equivalents for the KQL hunting queries.
+// Feed it your EDR/Sysmon logs (Sysmon EventCodes shown here; index
+// shown as edr) for the host-side variants. Replace the index names
+// with your own. Same logic, same write-ups.
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-6-2026.html
+// Logic: BleepingComputer confirmed on Dec 4, 2026 that download links on
+// G.SKILL's official site (gskill.com) had been modified to point to
+// gskill[.]cfd, a lookalike domain registered Dec 1, 2026 through
+// NiceNIC and hosted at 91.219.238[.]66 in Hungary. An archived copy of
+// the download page from Nov 23, 2026 shows the files were previously
+// hosted on G.SKILL's own domain, so the compromise happened in the
+// last two weeks. The links serve ZIP archives containing an unsigned
+// MSI installer (reported at roughly 105 MB by PCMag, far larger than
+// the legitimate utilities) posing as G.SKILL's Trident Z Lighting
+// Control software. The installer drops files into a folder named
+// "TechMaxliteTechSoft" and launches the software automatically. It
+// abuses a digitally signed Twake Desktop executable (signed by Cozy
+// Cloud): the attackers modified the application's app.asar archive in
+// its "resources" subfolder, which contains a trojanized gui/main.js
+// JavaScript file that Twake.exe loads automatically - Windows sees a
+// trusted, signed program while the JavaScript inside does the
+// attacker's work. Once launched, the malware configures itself to
+// start automatically when the user logs into Windows, generates a
+// unique identifier for the infected device, and connects to a
+// command-and-control server at privatel11ayer[.]com, sending the
+// computer name, Windows username, victim identifier and what appear
+// to be campaign identifiers - one, "gskill03", is stored in a text
+// file bundled with the installer. It checks for new commands
+// approximately every three minutes, allowing the attackers to remotely
+// execute JavaScript code and download and launch additional malware.
+// It is not known when the site was compromised, how many users
+// downloaded the malicious installers, or what additional malware may
+// have been deployed. G.SKILL had not responded as of Dec 4, 2026.
+// Hunt the IoCs first (Variants 1-3), then the signed-binary abuse
+// and persistence (Variants 4-5), then the installer itself
+// (Variant 6). A hit on the C2 domain or the TechMaxliteTechSoft
+// folder is a confirmed infection - treat the host as compromised and
+// rebuild it rather than trying to clean the backdoor in place.
+
+// -- Variant 1: connections to the lookalike domain and the C2 server --
+// The two domains are the strongest signal in this incident: gskill.cfd
+// is the lookalike serving the poisoned downloads, privatel11ayer.com is
+// the backdoor's command-and-control server. Sysmon network events
+// (EventCode 3) carry the destination hostname where DNS resolved it;
+// match the hosting IP 91.219.238.66 as well for connections where the
+// hostname was not captured. The compromise window opens Dec 1, 2026
+// (domain registration); the download page was still clean on Nov 23.
+// Any hit is a confirmed infection - isolate the host and rebuild it.
+index=edr sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=3 earliest=-14d (DestinationHostname="*gskill.cfd" OR DestinationHostname="*privatel11ayer.com" OR DestinationIp="91.219.238.66")
+| table _time, Computer, User, Image, DestinationHostname, DestinationIp, DestinationPort
+| sort - _time
+
+// -- Variant 2: the ~3-minute C2 beacon --
+// The backdoor checks for new commands approximately every three
+// minutes, so an infected host shows a steady drumbeat of short
+// connections to privatel11ayer.com - roughly 20 an hour, sustained
+// for as long as the machine is on. Bucket by device and hour and keep
+// the busy ones: a handful of connections could be a single accidental
+// visit, a sustained ~20/hour cadence is the backdoor phoning home.
+// Cross-check a hit against Variant 1 for the same device and time.
+index=edr sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=3 earliest=-14d DestinationHostname="*privatel11ayer.com"
+| bucket _time span=1h
+| stats count as connections, earliest(_time) as first_seen, latest(_time) as last_seen, values(Image) as processes by Computer, _time
+| where connections >= 10
+| sort - connections
+
+// -- Variant 3: the TechMaxliteTechSoft install folder --
+// The installer drops its files into a folder named
+// "TechMaxliteTechSoft" - a name no legitimate software uses, so any
+// file creation under it is a hit (Sysmon EventCode 11). This variant
+// also catches the trojanized app.asar archive when Twake.exe touches
+// it. main.js on its own is far too generic to hunt, so it is not
+// matched by filename here; if you have other Twake Desktop installs,
+// compare their app.asar hashes against the one found here instead.
+// Manual step on a hit host: look for a text file in the install folder
+// containing the campaign identifier "gskill03" - that check runs on
+// the host, since Sysmon does not capture file contents.
+index=edr sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=11 earliest=-14d (TargetFilename="*TechMaxliteTechSoft*" OR TargetFilename="*Twake*app.asar")
+| table _time, Computer, User, Image, TargetFilename, Hashes
+| sort - _time
+
+// -- Variant 4: the signed Twake.exe running from the implant folder --
+// The attacker's cover is a legitimate, digitally signed Twake Desktop
+// executable - so do not hunt Twake.exe by name alone, or every real
+// Twake user lights up. The discriminator is the path: the backdoor
+// runs from inside the TechMaxliteTechSoft folder. The second half of
+// this variant is what the backdoor does once it is running - remote
+// JavaScript execution and downloading and launching additional
+// malware - so a shell, interpreter, downloader or network tool
+// spawned by Twake.exe is a compromise until proven otherwise. A
+// legitimate Twake Desktop install has no reason to spawn any of these.
+index=edr sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1 earliest=-14d ((Image="*Twake.exe" AND CommandLine="*TechMaxliteTechSoft*") OR (ParentImage="*Twake.exe" AND Image IN ("*\\cmd.exe", "*\\powershell.exe", "*\\pwsh.exe", "*\\wscript.exe", "*\\cscript.exe", "*\\mshta.exe", "*\\rundll32.exe", "*\\regsvr32.exe", "*\\curl.exe", "*\\wget.exe", "*\\bitsadmin.exe", "*\\certutil.exe", "*\\msiexec.exe", "*\\regasm.exe", "*\\regsvcs.exe")))
+| table _time, Computer, User, Image, CommandLine, ParentImage, ParentCommandLine
+| sort - _time
+
+// -- Variant 5: startup persistence --
+// The malware configures itself to start automatically when the user
+// logs into Windows, and Reddit users reported unfamiliar applications
+// appearing among their Windows startup programs after installing the
+// lighting software. Hunt Run and RunOnce value writes (Sysmon
+// EventCode 13) whose value points at the implant folder or at Twake.exe
+// launched from it. A Run entry pointing at a legitimate Twake install
+// path is not this - the folder name is the discriminator, so check any
+// other Twake startup entry against its install path before clearing it.
+index=edr sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=13 earliest=-14d (TargetObject="*\\CurrentVersion\\Run*" AND (Details="*TechMaxliteTechSoft*" OR Details="*Twake.exe"))
+| table _time, Computer, User, Image, TargetObject, Details
+| sort - _time
+
+// -- Variant 6: the unsigned MSI installer --
+// The poisoned download is a ZIP containing an unsigned MSI installer
+// that poses as Trident Z Lighting Control software. Hunt msiexec
+// executions whose command line references the implant folder or a
+// G.SKILL download. Sysmon does not expose the installer signature, so
+// confirm "unsigned" on the host (right-click the MSI > Properties >
+// Digital Signatures, or Get-AuthenticodeSignature) - the legitimate
+// G.SKILL utilities are signed and far smaller than the roughly 105 MB
+// malicious MSI reported by PCMag, so an unsigned, oversized MSI is the
+// tell. Pair a hit with Variant 1: a host that fetched the MSI from
+// gskill.cfd and then ran it is the full infection chain.
+index=edr sourcetype="XmlWinEventLog:Microsoft-Windows-Sysmon/Operational" EventCode=1 earliest=-14d Image="*\\msiexec.exe" (CommandLine="*TechMaxliteTechSoft*" OR CommandLine="*gskill*")
+| table _time, Computer, User, CommandLine, ParentImage, ParentCommandLine
+| sort - _time
