@@ -1,0 +1,69 @@
+// Splunk SPL equivalents for the KQL hunting queries.
+// Feed it your endpoint sourcetype (Sysmon / EDR process and file
+// events). Index, sourcetype and field names shown here are
+// examples - replace them with your own. Same logic, same
+// write-up.
+// Exploitation of NemesIIS (CVE-2026-142748, CVSS 9.8) escalated
+// to Sorry ransomware deployment on December 12, 2026: Unit 42
+// observed it on a vulnerable Exchange server (encryption
+// reaching the Exchange and IIS directories, no ransomware
+// executable written to disk, every stage as SYSTEM inside
+// Microsoft-signed processes) and Huntress reported ransomware
+// shortly after exploitation on Windows Server 2012 R2 hosts,
+// which will never receive a fix. The chain both teams describe:
+// w3wp.exe starts MSBuild.exe, which loads the encryptor in
+// memory from a project file; scheduled tasks run MSBuild as
+// SYSTEM, database services are stopped, and encrypted files are
+// renamed with the .sorry extension. Named artefacts from the
+// reporting only: .sorry extension, README.md ransom notes,
+// DeviceHealth scheduled tasks. No IPs, hashes or project-file
+// names were published, so none are invented here.
+
+// -- Variant 1: w3wp.exe spawning MSBuild.exe --
+// The high-fidelity pair Unit 42 flagged; no legitimate use on an
+// IIS or Exchange server. Any hit is a triage priority.
+index=endpoint earliest=-14d
+| where lower(parent_process_name)="w3wp.exe" AND lower(process_name)="msbuild.exe"
+| table _time, host, user, parent_process_name, parent_process, process_name, process
+| sort - _time
+
+// -- Variant 2: MSBuild.exe running as SYSTEM outside a build --
+// Legitimate builds rarely run as SYSTEM on a web server. Keep the
+// command line: a project-file path in a web, temp or
+// user-writable folder is the tell.
+index=endpoint earliest=-14d
+| where lower(process_name)="msbuild.exe" AND (lower(user) LIKE "%system%" OR user="S-1-5-18")
+| table _time, host, user, parent_process_name, process_name, process, process_path
+| sort - _time
+
+// -- Variant 3: files renamed with the .sorry extension --
+// A burst on one host, especially under Exchange or IIS
+// directories, is encryption in progress or already done.
+index=endpoint earliest=-14d file_name="*.sorry"
+| stats count AS sorry_files, min(_time) AS first_seen, max(_time) AS last_seen, values(process_name) AS initiating_processes BY host
+| sort - last_seen
+
+// -- Variant 4: README.md ransom notes written by w3wp/MSBuild --
+// README.md is common, so only fire when the writing process is
+// part of the observed chain. Pair with Variant 3.
+index=endpoint earliest=-14d file_name="README.md"
+| where lower(process_name) IN ("w3wp.exe","msbuild.exe")
+| table _time, host, file_name, file_path, process_name, process
+| sort - _time
+
+// -- Variant 5: DeviceHealth scheduled tasks / MSBuild persistence --
+// Scheduled tasks run MSBuild as SYSTEM in the observed chain;
+// DeviceHealth is the task name named in the reporting.
+index=endpoint earliest=-14d
+| where lower(process_name) IN ("schtasks.exe","at.exe") AND (process LIKE "%DeviceHealth%" OR process LIKE "%MSBuild%")
+| table _time, host, user, parent_process_name, process_name, process
+| sort - _time
+
+// -- Variant 6: database / Exchange services stopped by the chain --
+// Database services are stopped before encryption so locked files
+// can be renamed. Scoped to parents in the observed chain so
+// routine admin service stops do not match.
+index=endpoint earliest=-14d
+| where lower(process_name) IN ("sc.exe","net.exe","net1.exe") AND process LIKE "%stop%" AND lower(parent_process_name) IN ("w3wp.exe","msbuild.exe","cmd.exe","powershell.exe","pwsh.exe")
+| table _time, host, user, parent_process_name, parent_process, process_name, process
+| sort - _time
