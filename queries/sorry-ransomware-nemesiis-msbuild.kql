@@ -1,0 +1,118 @@
+// ============================================================================
+// Hunt: Sorry ransomware delivered through NemesIIS (CVE-2026-142748)
+//   via w3wp.exe spawning MSBuild.exe (Unit 42 / Huntress, Dec 12, 2026)
+// MITRE ATT&CK: T1190 (Exploit Public-Facing Application), T1127.001
+//              (Trusted Developer Utilities Proxy Execution: MSBuild),
+//              T1053.005 (Scheduled Task), T1489 (Service Stop),
+//              T1486 (Data Encrypted for Impact)
+// Data: Microsoft Defender - DeviceProcessEvents, DeviceFileEvents
+//   (Defender for Endpoint)
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-13-2026.html
+// Logic: Exploitation of NemesIIS (CVE-2026-142748, CVSS 9.8), the
+//   unauthenticated code-injection flaw in classic ASP.NET on IIS,
+//   escalated to ransomware deployment on December 12, 2026. Palo
+//   Alto Networks Unit 42 observed an attacker exploit the flaw to
+//   deploy Sorry ransomware on a vulnerable Microsoft Exchange
+//   server, with encryption reaching the Exchange and IIS
+//   directories; Huntress separately reported ransomware deployed
+//   shortly after exploitation in a limited number of incidents, so
+//   far on Windows Server 2012 R2 hosts - a platform whose final
+//   Extended Security Update shipped in October 2026, so no patch
+//   is coming for it. Huntress counted at least 3,395 impacted
+//   servers in about 3,066 organizations as of December 12 at
+//   13:33 UTC, and CISA's KEV catalog now marks the flaw as known
+//   to be used in ransomware campaigns. Both teams describe the
+//   same chain: the IIS worker process w3wp.exe starts MSBuild.exe,
+//   which loads the encryptor in memory from a project file;
+//   scheduled tasks run MSBuild as SYSTEM, database services are
+//   stopped, and encrypted files are renamed with the .sorry
+//   extension. Because Exchange application pools run as
+//   LocalSystem, every stage ran as SYSTEM inside Microsoft-signed
+//   processes, and no ransomware executable was written to disk -
+//   so file-based detections alone may miss this chain. Unit 42
+//   calls w3wp.exe spawning MSBuild.exe a high-fidelity sign of
+//   compromise, because that parent-child pair has no legitimate
+//   use on an IIS or Exchange server. This file hunts the
+//   ransomware chain itself; the December 9 file
+//   cve-2026-142748-nemesiis.kql hunts the initial exploitation.
+//   No attacker IPs, hashes or project-file names have been
+//   published, so no IoCs are invented here - the only named
+//   artefacts used are the ones in the reporting: the .sorry
+//   extension, README.md ransom notes and DeviceHealth scheduled
+//   tasks. Any hit on Variant 1, 3 or 4 is a likely encryption
+//   event - isolate the server, preserve the IIS logs, and check
+//   for stolen ASP.NET machine keys and cloud credentials before
+//   rebuilding. Windows Server 2012 R2 hosts have no fix: take
+//   them off the internet or retire them.
+// ============================================================================
+
+// -- Variant 1: w3wp.exe spawning MSBuild.exe --
+// The high-fidelity pair Unit 42 flagged. The IIS worker process
+// has no legitimate reason to start the .NET build engine on an
+// IIS or Exchange server. Any hit is a triage priority.
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where InitiatingProcessFileName =~ "w3wp.exe"
+| where FileName =~ "MSBuild.exe"
+| project TimeGenerated, DeviceName, AccountName, InitiatingProcessFileName, InitiatingProcessCommandLine, FileName, ProcessCommandLine, FolderPath
+| order by TimeGenerated desc
+
+// -- Variant 2: MSBuild.exe running as SYSTEM outside a build --
+// In the observed chain the encryptor runs as SYSTEM inside the
+// Microsoft-signed MSBuild.exe, loaded in memory from a project
+// file. Legitimate builds rarely run as SYSTEM on a web server.
+// Keep the command line: a project-file path in a web, temp or
+// user-writable folder is the tell.
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where FileName =~ "MSBuild.exe"
+| where AccountName has "SYSTEM" or AccountSid == "S-1-5-18"
+| project TimeGenerated, DeviceName, AccountName, InitiatingProcessFileName, FileName, ProcessCommandLine, FolderPath
+| order by TimeGenerated desc
+
+// -- Variant 3: files renamed with the .sorry extension --
+// Encrypted files are renamed with the .sorry extension. A burst
+// of these on one host, especially under Exchange or IIS
+// directories, is encryption in progress or already done.
+DeviceFileEvents
+| where TimeGenerated > ago(14d)
+| where FileName endswith ".sorry"
+| summarize SorryFiles = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), InitiatingProcesses = make_set(InitiatingProcessFileName, 10) by DeviceName
+| order by LastSeen desc
+
+// -- Variant 4: README.md ransom notes written by w3wp/MSBuild --
+// README.md is a common filename, so this variant only fires when
+// the writing process is part of the observed chain. Pair it with
+// Variant 3 on the same host and timeframe.
+DeviceFileEvents
+| where TimeGenerated > ago(14d)
+| where FileName =~ "README.md"
+| where InitiatingProcessFileName in~ ("w3wp.exe", "MSBuild.exe")
+| project TimeGenerated, DeviceName, FileName, FolderPath, InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by TimeGenerated desc
+
+// -- Variant 5: DeviceHealth scheduled tasks / MSBuild persistence --
+// Scheduled tasks run MSBuild as SYSTEM in the observed chain, and
+// the reporting names DeviceHealth scheduled tasks as a hunt
+// artefact. This variant catches task creation mentioning
+// DeviceHealth or MSBuild, whoever creates it.
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where FileName in~ ("schtasks.exe", "at.exe")
+| where ProcessCommandLine has_any ("DeviceHealth", "MSBuild")
+| project TimeGenerated, DeviceName, AccountName, InitiatingProcessFileName, FileName, ProcessCommandLine
+| order by TimeGenerated desc
+
+// -- Variant 6: database / Exchange services stopped by the chain --
+// Database services are stopped before encryption so locked files
+// can be renamed. Scoped to service-stop commands issued by
+// w3wp.exe, MSBuild.exe or a shell they spawned - routine admin
+// service stops from an interactive session will not match the
+// parent filter.
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where FileName in~ ("sc.exe", "net.exe", "net1.exe")
+| where ProcessCommandLine has_any ("stop", "/stop")
+| where InitiatingProcessFileName in~ ("w3wp.exe", "MSBuild.exe", "cmd.exe", "powershell.exe", "pwsh.exe")
+| project TimeGenerated, DeviceName, AccountName, InitiatingProcessFileName, InitiatingProcessCommandLine, FileName, ProcessCommandLine
+| order by TimeGenerated desc
