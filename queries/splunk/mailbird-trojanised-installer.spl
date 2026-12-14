@@ -1,0 +1,55 @@
+// Splunk SPL equivalents for the KQL hunting queries.
+// Feed it your endpoint, DNS and proxy sourcetypes (Sysmon / EDR
+// file, process and network events). Index, sourcetype and field
+// names shown here are examples - replace them with your own.
+// Same logic, same write-up.
+// Some official 64-bit Windows installers and in-app updates for
+// Mailbird Next 4.38.2, released November 19, 2026, were modified
+// to include broad-access malware; genuine and tampered packages
+// carried the same version number, so a version inventory alone
+// cannot separate clean installs from tampered ones. Version
+// 4.39.1, released December 13, 2026, detects and removes the
+// identified malware. Published indicators: primary domain
+// bleakmidnight.com, second built-in domain addwfdf.jkiuy.shop
+// (use unconfirmed), and the tampered installer's SHA-256.
+
+// -- Variant 1: tampered installer by published SHA-256 --
+// The exact hash Mailbird published; the cleanest separator
+// between genuine and tampered 4.38.2 packages.
+index=endpoint earliest=-30d
+  sha256="67d9798210bc4cd697856a794d58589d9a2209254bf036e773c282ab328ce91a"
+| table _time, host, user, file_name, file_path, sha256, process_name
+| sort - _time
+
+// -- Variant 2: connections to the primary malware domain --
+// Block and hunt bleakmidnight.com for all applications, in
+// endpoint, DNS and proxy logs - not only the mail client.
+index IN (endpoint, dns, proxy) earliest=-30d
+  (query="*bleakmidnight.com*" OR url="*bleakmidnight.com*" OR dest="*bleakmidnight.com*")
+| table _time, host, user, process_name, query, url, dest, dest_ip, dest_port
+| sort - _time
+
+// -- Variant 3: second built-in domain, use unconfirmed --
+// addwfdf.jkiuy.shop was built into the malware; Mailbird could
+// not confirm it was used. A hit matters, absence proves nothing.
+index IN (endpoint, dns, proxy) earliest=-30d
+  (query="*addwfdf.jkiuy.shop*" OR url="*addwfdf.jkiuy.shop*" OR dest="*addwfdf.jkiuy.shop*")
+| table _time, host, user, process_name, query, url, dest, dest_ip, dest_port
+| sort - _time
+
+// -- Variant 4: Mailbird 4.38.2 exposure inventory --
+// Scoping only, not a detection: genuine and tampered packages
+// share this version. Use the host list to drive the 4.39.1
+// update and prioritise the hash and domain hunts.
+index=endpoint earliest=-30d process_name="*mailbird*" file_version="4.38.2*"
+| stats min(_time) AS first_seen, max(_time) AS last_seen, values(user) AS users BY host, process_name, file_version
+| sort - last_seen
+
+// -- Variant 5: Mailbird installer files written since Nov 19 --
+// Catches installer drops whose hash was not captured, including
+// in-app update payloads. Pair with Variant 1 and the 4.39.1
+// in-app alert before calling a host clean or infected.
+index=endpoint earliest=-30d file_name="*mailbird*"
+  (file_name="*.exe" OR file_name="*.msi")
+| table _time, host, user, file_name, file_path, sha256, process_name
+| sort - _time
