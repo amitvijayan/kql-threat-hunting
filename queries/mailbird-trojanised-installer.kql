@@ -1,0 +1,90 @@
+// ============================================================================
+// Hunt: Trojanised Mailbird Next installers and in-app updates
+//   (Mailbird security notice, December 13, 2026)
+// MITRE ATT&CK: T1195.002 (Supply Chain Compromise: Compromise
+//              Software Supply Chain), T1071.001 (Application
+//              Layer Protocol: Web Protocols)
+// Data: Microsoft Defender - DeviceFileEvents, DeviceNetworkEvents,
+//   DeviceProcessEvents (Defender for Endpoint)
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-14-2026.html
+// Logic: Some official 64-bit Windows installers and in-app
+//   updates for Mailbird Next version 4.38.2, released
+//   November 19, 2026, were modified to include malware.
+//   Genuine and tampered packages carried the same version
+//   number, so running 4.38.2 does not by itself mean a
+//   computer was infected - a version-number inventory alone
+//   cannot separate clean installs from tampered ones. Mailbird
+//   describes the payload as broad-access malware, not
+//   specifically targeting Mailbird email or data, and says it
+//   cannot confirm whether the access was used on any computer;
+//   a limited number of users were affected. Version 4.39.1,
+//   released December 13, 2026, detects the identified malware,
+//   shows a security alert in the app and removes it. Mailbird
+//   published three indicators: the primary malware domain
+//   bleakmidnight.com, to block for all applications and hunt in
+//   endpoint, DNS and proxy logs; a second domain,
+//   addwfdf.jkiuy.shop, built into the malware but with use
+//   unconfirmed; and the SHA-256 hash of the tampered
+//   installer. The notice does not say when the tampering began,
+//   when it was discovered, or how modified files entered the
+//   distribution channel. Hunt from November 19 onward. Any hit
+//   on Variant 1 or 2 is a likely infection: update to 4.39.1
+//   or later, watch for the in-app alert, and treat any mailbox
+//   used on the machine as exposed until passwords, app
+//   passwords and sessions are reset from a trusted device.
+// ============================================================================
+
+// -- Variant 1: tampered installer by published SHA-256 --
+// The exact hash Mailbird published for the tampered installer.
+// This is the cleanest separator between genuine and tampered
+// 4.38.2 packages, because the version numbers are identical.
+DeviceFileEvents
+| where TimeGenerated > ago(30d)
+| where SHA256 =~ "67d9798210bc4cd697856a794d58589d9a2209254bf036e773c282ab328ce91a"
+| project TimeGenerated, DeviceName, AccountName, FileName, FolderPath, SHA256, InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by TimeGenerated desc
+
+// -- Variant 2: connections to the primary malware domain --
+// bleakmidnight.com is the domain Mailbird says to block for all
+// applications and hunt in endpoint, DNS and proxy logs. Any
+// process resolving or connecting to it is a triage priority,
+// not only the mail client.
+DeviceNetworkEvents
+| where TimeGenerated > ago(30d)
+| where RemoteUrl has "bleakmidnight.com"
+| project TimeGenerated, DeviceName, AccountName, InitiatingProcessFileName, InitiatingProcessCommandLine, RemoteUrl, RemoteIP, RemotePort
+| order by TimeGenerated desc
+
+// -- Variant 3: second built-in domain, use unconfirmed --
+// addwfdf.jkiuy.shop was built into the malware but Mailbird
+// could not confirm it was used. A hit still matters - it would
+// be the first sign the fallback channel was activated - but
+// absence of hits proves nothing.
+DeviceNetworkEvents
+| where TimeGenerated > ago(30d)
+| where RemoteUrl has "addwfdf.jkiuy.shop"
+| project TimeGenerated, DeviceName, AccountName, InitiatingProcessFileName, InitiatingProcessCommandLine, RemoteUrl, RemoteIP, RemotePort
+| order by TimeGenerated desc
+
+// -- Variant 4: Mailbird 4.38.2 exposure inventory --
+// Scoping only, not a detection: genuine and tampered packages
+// share this version number. Use the device list to drive the
+// update to 4.39.1 or later and to prioritise the hash and
+// domain hunts above on those hosts.
+DeviceProcessEvents
+| where TimeGenerated > ago(30d)
+| where FileName has "mailbird"
+| where ProcessVersionInfoProductVersion startswith "4.38.2"
+| summarize FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Accounts = make_set(AccountName, 10) by DeviceName, FileName, ProcessVersionInfoProductVersion
+| order by LastSeen desc
+
+// -- Variant 5: Mailbird installer files written since Nov 19 --
+// Catches installer drops whose hash was not captured, including
+// in-app update payloads. Pair each device with Variant 1 and
+// the 4.39.1 in-app alert before calling it clean or infected.
+DeviceFileEvents
+| where TimeGenerated > ago(30d)
+| where FileName has "mailbird"
+| where FileName endswith ".exe" or FileName endswith ".msi"
+| project TimeGenerated, DeviceName, AccountName, FileName, FolderPath, SHA256, InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by TimeGenerated desc
