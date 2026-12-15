@@ -1,0 +1,115 @@
+// ============================================================================
+// Hunt: Popup Maker WordPress plugin notification-feed backdoor
+//   (Wordfence report, December 14, 2026)
+// MITRE ATT&CK: T1195.002 (Supply Chain Compromise: Compromise
+//              Software Supply Chain), T1059.007 (Command and
+//              Scripting Interpreter: JavaScript), T1105 (Ingress
+//              Tool Transfer), T1078 (Valid Accounts), T1505.003
+//              (Server Software Component: Web Shell), T1041
+//              (Exfiltration Over C2 Channel)
+// Data: Microsoft Defender - DeviceNetworkEvents, DeviceFileEvents,
+//   DeviceProcessEvents; web access logs (W3CIISLog as an example -
+//   point at your reverse-proxy/WAF logs for WordPress front ends)
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-15-2026.html
+// Logic: Attackers compromised the vendor-controlled admin-notice
+//   feed used by Popup Maker Core 1.17.1 through 1.24.0 (about
+//   600,000 installs; version 1.25.0 removed the remote-notice
+//   mechanism and is not impacted by this path). The official feed
+//   served a malicious global notice whose inline script survived
+//   the plugin's filtering - its allowlist permits script elements -
+//   and loaded a second-stage script from the look-alike domain
+//   wpopupmakerr[.]com. Running in a logged-in administrator's own
+//   session, that script obtained WordPress's plugin-upload token,
+//   downloaded and installed a rogue plugin disguised as
+//   "WP Uploads Manager", and sent credentials and a passwordless
+//   login URL to the attackers. The fake plugin created hidden
+//   administrator accounts and provided passwordless login, file
+//   management, PHP execution and self-repair. The first reported
+//   malicious plugin upload was December 13, 2026 at 23:02 UTC and
+//   the feed was still serving the notice on December 14 at 03:58
+//   UTC, helped by a 31-day cache lifetime; how many sites were
+//   actually backdoored is not established. Installed plugin files
+//   matched WordPress.org checksums, so file-integrity checks on
+//   Popup Maker itself will not find this. Do NOT open wp-admin on
+//   an affected version to fix it - opening the dashboard is the
+//   trigger. Update to 1.25.0 from outside the dashboard (hosting
+//   panel or WP-CLI with plugins skipped), then hunt below from
+//   December 13 onward and treat any hit as a full compromise
+//   requiring credential rotation.
+// ============================================================================
+
+// -- Variant 1: connections to the look-alike second-stage domain --
+// wpopupmakerr[.]com served the script that ran in the admin's
+// session. Any browser, server or proxy connection to it is a
+// triage priority - a hit from an admin workstation means the
+// dashboard trigger likely fired there.
+DeviceNetworkEvents
+| where TimeGenerated > ago(14d)
+| where RemoteUrl has "wpopupmakerr.com"
+| project TimeGenerated, DeviceName, AccountName, InitiatingProcessFileName, InitiatingProcessCommandLine, RemoteUrl, RemoteIP, RemotePort
+| order by TimeGenerated desc
+
+// -- Variant 2: plugin-upload requests in web access logs --
+// The script used the admin session's plugin-upload token to
+// install the rogue plugin. Legitimate plugin uploads are rare
+// and operator-driven; an upload-plugin POST outside a change
+// window, especially on December 13-14, is the installation tell.
+W3CIISLog
+| where TimeGenerated > ago(14d)
+| where csUriStem has "wp-admin"
+| where csUriQuery has "upload-plugin" or csUriStem has "update.php"
+| project TimeGenerated, cIP, csMethod, csUriStem, csUriQuery, csUserAgent, scStatus
+| order by TimeGenerated desc
+
+// -- Variant 3: PHP files under wp-content/uploads --
+// The brief's own checklist: PHP files under wp-content/uploads
+// have no legitimate reason to exist on most sites and are the
+// classic backdoor drop location for this chain.
+DeviceFileEvents
+| where TimeGenerated > ago(14d)
+| where FolderPath has "wp-content" and FolderPath has "uploads"
+| where FileName endswith ".php"
+| project TimeGenerated, DeviceName, AccountName, FileName, FolderPath, SHA256, InitiatingProcessFileName, InitiatingProcessCommandLine
+| order by TimeGenerated desc
+
+// -- Variant 4: new PHP files in wp-content/plugins --
+// The rogue "WP Uploads Manager" plugin lands as new PHP under
+// wp-content/plugins. Pair hits with a plugin inventory: any
+// plugin you did not install, and any administrator account you
+// did not create, means full compromise. Tune the path separators
+// to your estate (Windows vs Linux web roots).
+DeviceFileEvents
+| where TimeGenerated > ago(14d)
+| where FolderPath has "wp-content" and FolderPath has "plugins"
+| where FileName endswith ".php"
+| where ActionType in~ ("FileCreated", "FileModified")
+| project TimeGenerated, DeviceName, AccountName, ActionType, FileName, FolderPath, SHA256, InitiatingProcessFileName
+| order by TimeGenerated desc
+
+// -- Variant 5: PHP worker processes spawning shells/downloaders --
+// The fake plugin provides PHP execution, so post-compromise
+// activity shows up as the PHP process starting shells or
+// downloaders it normally never starts. Tune the child list to
+// what your PHP workers legitimately spawn.
+let SuspiciousChildren = dynamic([
+    "sh", "bash", "dash", "zsh", "ksh", "curl", "wget", "nc", "ncat",
+    "perl", "ruby", "python", "python3", "powershell.exe", "cmd.exe",
+    "certutil.exe", "bitsadmin.exe", "mshta.exe"]);
+DeviceProcessEvents
+| where TimeGenerated > ago(14d)
+| where InitiatingProcessFileName in~ ("php", "php-cgi", "php-fpm", "php.exe", "php-cgi.exe")
+| where FileName in~ (SuspiciousChildren)
+| project TimeGenerated, DeviceName, InitiatingProcessFileName, InitiatingProcessCommandLine, FileName, ProcessCommandLine, InitiatingProcessAccountName
+| order by TimeGenerated desc
+
+// -- Variant 6: web server outbound to rare destinations --
+// Credentials and a passwordless login URL were sent to the
+// attackers, and the backdoor self-repairs, so a compromised
+// WordPress host may call out to destinations it never used
+// before. Baseline first, then review first-seen destinations
+// from December 13 onward. Tune the process list to your stack.
+DeviceNetworkEvents
+| where TimeGenerated > ago(14d)
+| where InitiatingProcessFileName in~ ("php", "php-cgi", "php-fpm", "php.exe", "php-cgi.exe", "httpd", "apache2", "nginx", "w3wp.exe")
+| summarize FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Connections = count() by DeviceName, InitiatingProcessFileName, RemoteUrl, RemoteIP, RemotePort
+| order by FirstSeen desc
