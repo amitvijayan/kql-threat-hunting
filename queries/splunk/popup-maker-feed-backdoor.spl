@@ -1,0 +1,64 @@
+// Splunk SPL equivalents for the KQL hunting queries.
+// Feed it your web access, endpoint, DNS and proxy sourcetypes
+// (Apache/Nginx/IIS access logs, Sysmon / EDR file, process and
+// network events). Index, sourcetype and field names shown here
+// are examples - replace them with your own.
+// Same logic, same write-up.
+// Attackers compromised the vendor-controlled admin-notice feed
+// used by Popup Maker Core 1.17.1 through 1.24.0; version 1.25.0
+// removed the remote-notice mechanism and is not impacted by
+// this path. The poisoned notice loaded a second-stage script
+// from wpopupmakerr[.]com in a logged-in administrator's session,
+// which used the plugin-upload token to install a rogue plugin
+// disguised as "WP Uploads Manager", sent credentials and a
+// passwordless login URL to the attackers, and created hidden
+// administrator accounts with PHP execution and self-repair.
+// First reported malicious plugin upload December 13, 2026 at
+// 23:02 UTC; feed still serving the notice December 14 at 03:58
+// UTC. Do not open wp-admin on an affected version - that is the
+// trigger. Update to 1.25.0 from outside the dashboard, then hunt.
+
+// -- Variant 1: connections to the look-alike second-stage domain --
+// Any browser, server or proxy connection to wpopupmakerr[.]com
+// is a triage priority.
+index IN (endpoint, dns, proxy, web) earliest=-14d
+  (query="*wpopupmakerr.com*" OR url="*wpopupmakerr.com*" OR dest="*wpopupmakerr.com*" OR uri="*wpopupmakerr.com*")
+| table _time, host, user, process_name, query, url, dest, dest_ip, dest_port
+| sort - _time
+
+// -- Variant 2: plugin-upload requests in web access logs --
+// Legitimate plugin uploads are rare and operator-driven; an
+// upload-plugin request outside a change window is the tell.
+index=web earliest=-14d uri_path="*wp-admin*"
+  (uri_query="*upload-plugin*" OR uri_path="*update.php*")
+| table _time, src_ip, http_method, uri_path, uri_query, user_agent, status
+| sort - _time
+
+// -- Variant 3: PHP files under wp-content/uploads --
+// PHP in uploads has no legitimate reason to exist on most sites.
+index=endpoint earliest=-14d file_path="*wp-content*uploads*" file_name="*.php"
+| table _time, host, user, file_name, file_path, sha256, process_name
+| sort - _time
+
+// -- Variant 4: new PHP files in wp-content/plugins --
+// The rogue "WP Uploads Manager" plugin lands as new PHP under
+// wp-content/plugins. Pair with a plugin and admin-user audit.
+index=endpoint earliest=-14d file_path="*wp-content*plugins*" file_name="*.php"
+| table _time, host, user, action, file_name, file_path, sha256, process_name
+| sort - _time
+
+// -- Variant 5: PHP worker processes spawning shells/downloaders --
+// The fake plugin provides PHP execution; watch PHP parents.
+index=endpoint earliest=-14d
+  parent_process_name IN ("php", "php-cgi", "php-fpm", "php.exe", "php-cgi.exe")
+  process_name IN ("sh", "bash", "dash", "zsh", "ksh", "curl", "wget", "nc", "ncat", "perl", "ruby", "python", "python3", "powershell.exe", "cmd.exe", "certutil.exe", "bitsadmin.exe", "mshta.exe")
+| table _time, host, user, parent_process_name, parent_process, process_name, process
+| sort - _time
+
+// -- Variant 6: web server outbound to rare destinations --
+// Credentials and a passwordless login URL were sent out and the
+// backdoor self-repairs; review first-seen destinations.
+index IN (endpoint, proxy) earliest=-14d
+  process_name IN ("php", "php-cgi", "php-fpm", "php.exe", "php-cgi.exe", "httpd", "apache2", "nginx", "w3wp.exe")
+| stats min(_time) AS first_seen, max(_time) AS last_seen, count AS connections BY host, process_name, url, dest_ip, dest_port
+| sort - first_seen
