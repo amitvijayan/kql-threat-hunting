@@ -1,0 +1,113 @@
+// Splunk SPL equivalents for the KQL hunting queries.
+// Feed it your firewall/proxy egress, endpoint process/file and
+// identity sourcetypes. Index, sourcetype and field names shown
+// here are examples - replace them with your own, and scope
+// every search to your non-production hosts and apps by naming
+// convention or, better, an explicit inventory lookup.
+// Same logic, same write-up.
+// The Government of Alberta said it learned of its cyberattack
+// on December 12, 2026, that about 500 GB of data was accessed,
+// and on December 19 estimated about 350,000 people may have
+// been affected, with names, dates of birth, addresses, health
+// care numbers and Social Insurance Numbers among the data
+// released online. CBC News reported a deputy minister
+// confirming attackers accessed development and testing systems
+// populated with a mix of fictitious records and real citizen
+// data. Entry method, hosting application and attribution were
+// not disclosed, so no IoCs are invented here. Hunt
+// non-production for bulk reads, database dumps, archive
+// creation and large outbound transfers, and inventory where
+// real data sits outside production.
+
+// -- Variant 1: large egress volume from non-production sources --
+// Aggregate sent bytes per source/destination/day; a dev or
+// test system moving gigabytes externally is the finding.
+// Lower the threshold to your baseline.
+index=network earliest=-30d
+  (host="*dev*" OR host="*test*" OR host="*staging*"
+   OR host="*qa*" OR host="*uat*" OR host="*sandbox*")
+| bin _time span=1d
+| stats sum(bytes_out) AS SentBytes, count AS Events,
+    min(_time) AS FirstSeen, max(_time) AS LastSeen
+    BY host, src_ip, dest_ip, _time
+| eval SentGB = round(SentBytes/1073741824, 2)
+| where SentGB >= 1
+| sort - SentGB, - LastSeen
+
+// -- Variant 2: non-production hosts reaching rare external destinations --
+// A dev/test host repeatedly talking to an external destination
+// no other non-production host touches. Exclude package
+// registries, update services and known SaaS first.
+index=network earliest=-14d action=allowed
+  (host="*dev*" OR host="*test*" OR host="*staging*"
+   OR host="*qa*" OR host="*uat*" OR host="*sandbox*")
+| stats count AS Connections, dc(host) AS Devices,
+    min(_time) AS FirstSeen, max(_time) AS LastSeen,
+    latest(host) AS SampleDevice,
+    latest(process_name) AS SampleProcess
+    BY dest_ip, dest_port, dest
+| where Devices=1 AND Connections>=10
+| sort - Connections, - LastSeen
+
+// -- Variant 3: database dump and export tools on non-production hosts --
+// Dump/export utilities outside a refresh window, or writing
+// outside the application tree, mark collection. Allowlist
+// legitimate refresh jobs by account and parent process.
+index=endpoint earliest=-30d
+  (host="*dev*" OR host="*test*" OR host="*staging*"
+   OR host="*qa*" OR host="*uat*" OR host="*sandbox*")
+  (process_name IN (mysqldump, pg_dump, sqlcmd, bcp, expdp,
+                    mongodump, sqlite3)
+   OR process="*mysqldump*" OR process="*pg_dump*"
+   OR process="*mongodump*" OR process="*BACKUP DATABASE*"
+   OR process="*INTO OUTFILE*")
+| table _time, host, user, process_name, process,
+    parent_process_name, parent_process
+| sort - _time
+
+// -- Variant 4: archive creation on non-production hosts --
+// Large or repeated archive, backup and export files created
+// on dev/test hosts are staging until proven otherwise.
+index=endpoint earliest=-14d
+  (host="*dev*" OR host="*test*" OR host="*staging*"
+   OR host="*qa*" OR host="*uat*" OR host="*sandbox*")
+  (file_name="*.zip" OR file_name="*.7z" OR file_name="*.rar"
+   OR file_name="*.tar" OR file_name="*.tgz"
+   OR file_name="*.gz" OR file_name="*.bak"
+   OR file_name="*.sql" OR file_name="*.csv"
+   OR file_name="*.parquet")
+| bin _time span=1h
+| stats count AS Files, min(_time) AS FirstSeen,
+    max(_time) AS LastSeen, latest(file_name) AS SampleFile,
+    latest(file_path) AS SampleFolder
+    BY host, user, process_name, _time
+| where Files>=5
+| sort - Files, - LastSeen
+
+// -- Variant 5: upload and sync tools run from non-production hosts --
+// rclone, azcopy, cloud sync, curl/wget uploads and netcat
+// transfers need a pipeline allowlist; any hit outside a known
+// account or schedule is a hunt.
+index=endpoint earliest=-30d
+  (host="*dev*" OR host="*test*" OR host="*staging*"
+   OR host="*qa*" OR host="*uat*" OR host="*sandbox*")
+  (process_name IN (rclone, azcopy, nc, ncat, socat, curl, wget)
+   OR process="*aws s3 sync*" OR process="*aws s3 cp*"
+   OR process="*gsutil cp*" OR process="*gsutil rsync*"
+   OR process="*--upload-file*" OR process="* -T *"
+   OR process="*Invoke-WebRequest*"
+   OR process="*Start-BitsTransfer*")
+| table _time, host, user, process_name, process,
+    parent_process_name
+| sort - _time
+
+// -- Variant 6: sign-ins to non-production apps from new sources --
+// Entry was undisclosed, so watch who reaches non-production
+// at all, especially accounts that also hold production access.
+index=auth earliest=-30d action=success
+  (app="*dev*" OR app="*test*" OR app="*staging*"
+   OR app="*qa*" OR app="*uat*" OR app="*sandbox*")
+| stats count AS Signins, min(_time) AS FirstSeen,
+    max(_time) AS LastSeen
+    BY user, app, src_ip, country
+| sort - FirstSeen
