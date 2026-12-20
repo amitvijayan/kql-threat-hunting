@@ -1,0 +1,158 @@
+// ============================================================================
+// Hunt: Real production data in dev/test systems - bulk access and
+//       exfiltration (Alberta government breach, December 2026)
+// MITRE ATT&CK: T1005 (Data from Local System), T1213 (Data from
+//              Information Repositories), T1560.001 (Archive
+//              Collected Data: Archive via Utility), T1048
+//              (Exfiltration Over Alternative Protocol), T1041
+//              (Exfiltration Over C2 Channel)
+// Data: Microsoft Defender Device* tables for the host variants,
+//   Microsoft Sentinel CommonSecurityLog (firewall/proxy egress
+//   with byte counts) and SigninLogs for the identity variant.
+//   Every variant scopes to non-production by hostname or app
+//   name markers - replace the marker lists with your own
+//   dev/test/staging naming convention, or better, an explicit
+//   inventory of non-production hosts and apps. Tune field
+//   names to your feeds.
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-20-2026.html
+// Logic: The Government of Alberta said it learned of its
+//   cyberattack on December 12, 2026, that about 500 GB of data
+//   was accessed, and on December 19 estimated about 350,000
+//   people may have been affected, with names, dates of birth,
+//   addresses, Alberta health care numbers and Social Insurance
+//   Numbers among the data released online. CBC News reported a
+//   deputy minister confirming attackers accessed government
+//   development and testing systems populated with a mix of
+//   fictitious records and real citizen data. Alberta has not
+//   disclosed how the intruder got in, which ministry
+//   application hosted the systems, or official attribution,
+//   so no entry vector, actor or IoCs are invented here. The
+//   detection lesson is the environment, not the entry:
+//   production controls do not protect people if real
+//   production data is copied into dev and test systems with
+//   weaker monitoring. Hunt non-production hosts and apps for
+//   bulk reads, database dumps, archive creation and large
+//   outbound transfers, and inventory where real data sits
+//   outside production so it can be masked, minimised or
+//   monitored like production.
+// ============================================================================
+
+// -- Variant 1: large egress volume from non-production sources --
+// The Alberta scale was about 500 GB accessed. Aggregate sent
+// bytes per source/destination/day from firewall or proxy logs
+// and rank; a dev or test system moving gigabytes externally
+// is the finding. Lower the threshold to your baseline - the
+// point is non-production egress should be small and known.
+// Scope SourceIP/DeviceName to your non-production ranges or
+// inventory if hostname markers are not in this feed.
+let NonProdMarkers = dynamic(["dev", "test", "staging", "stage", "qa", "uat", "sandbox"]);
+CommonSecurityLog
+| where TimeGenerated > ago(30d)
+| where DeviceName has_any (NonProdMarkers)
+| summarize SentGB = round(sum(todouble(SentBytes)) / 1073741824, 2),
+    Events = count(), FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated)
+    by DeviceName, SourceIP, DestinationIP, bin(TimeGenerated, 1d)
+| where SentGB >= 1
+| sort by SentGB desc, LastSeen desc
+
+// -- Variant 2: non-production hosts reaching rare external destinations --
+// Where byte counts are unavailable, connection shape still
+// works: a dev/test host talking to an external destination no
+// other non-production host touches, repeatedly, deserves a
+// look. Exclude your package registries, update services and
+// known SaaS first.
+let NonProdMarkers2 = dynamic(["dev", "test", "staging", "stage", "qa", "uat", "sandbox"]);
+DeviceNetworkEvents
+| where TimeGenerated > ago(14d)
+| where DeviceName has_any (NonProdMarkers2)
+| where ActionType == "ConnectionSuccess"
+| where RemoteIPType == "Public"
+| summarize Connections = count(), Devices = dcount(DeviceName),
+    FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated),
+    SampleDevice = take_any(DeviceName),
+    SampleProcess = take_any(InitiatingProcessFileName)
+    by RemoteIP, RemotePort, RemoteUrl
+| where Devices == 1 and Connections >= 10
+| sort by Connections desc, LastSeen desc
+
+// -- Variant 3: database dump and export tools on non-production hosts --
+// Real data in dev/test is usually reached through the
+// database. Dump/export utilities running there - especially
+// outside a refresh window, or writing to a path outside the
+// application tree - mark collection. Legitimate refresh jobs
+// are known and schedulable; allowlist them by account and
+// parent process, not by tool name alone.
+let NonProdMarkers3 = dynamic(["dev", "test", "staging", "stage", "qa", "uat", "sandbox"]);
+DeviceProcessEvents
+| where TimeGenerated > ago(30d)
+| where DeviceName has_any (NonProdMarkers3)
+| where FileName in~ ("mysqldump", "mysqldump.exe", "pg_dump", "pg_dump.exe",
+    "sqlcmd", "sqlcmd.exe", "bcp", "bcp.exe", "expdp", "expdp.exe",
+    "mongodump", "mongodump.exe", "sqlite3", "sqlite3.exe")
+    or ProcessCommandLine has_any ("mysqldump", "pg_dump", "mongodump",
+    "BACKUP DATABASE", "COPY ", "SELECT * INTO OUTFILE")
+| project TimeGenerated, DeviceName, AccountName, FileName,
+    ProcessCommandLine, InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by TimeGenerated desc
+
+// -- Variant 4: archive creation on non-production hosts --
+// Bulk data leaves compressed. Large or repeated archive,
+// backup and export files created on dev/test hosts - .zip,
+// .7z, .rar, .tar, .bak, .sql, .csv, .parquet - are staging
+// until proven otherwise. Rank by count per host and account;
+// a single backup during a refresh is noise, a burst is not.
+let NonProdMarkers4 = dynamic(["dev", "test", "staging", "stage", "qa", "uat", "sandbox"]);
+DeviceFileEvents
+| where TimeGenerated > ago(14d)
+| where DeviceName has_any (NonProdMarkers4)
+| where ActionType in ("FileCreated", "FileModified")
+| where FileName endswith ".zip" or FileName endswith ".7z"
+    or FileName endswith ".rar" or FileName endswith ".tar"
+    or FileName endswith ".tgz" or FileName endswith ".gz"
+    or FileName endswith ".bak" or FileName endswith ".sql"
+    or FileName endswith ".csv" or FileName endswith ".parquet"
+| summarize Files = count(), FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated),
+    SampleFile = take_any(FileName),
+    SampleFolder = take_any(FolderPath)
+    by DeviceName, AccountName, InitiatingProcessFileName,
+    bin(TimeGenerated, 1h)
+| where Files >= 5
+| sort by Files desc, LastSeen desc
+
+// -- Variant 5: upload and sync tools run from non-production hosts --
+// rclone, azcopy, aws/gcloud sync, curl/wget uploads and
+// netcat-style transfers have legitimate uses in pipelines,
+// which is exactly why they need an allowlist. Any hit outside
+// a known pipeline account or schedule is a hunt, and the
+// command line usually names the destination.
+let NonProdMarkers5 = dynamic(["dev", "test", "staging", "stage", "qa", "uat", "sandbox"]);
+DeviceProcessEvents
+| where TimeGenerated > ago(30d)
+| where DeviceName has_any (NonProdMarkers5)
+| where FileName in~ ("rclone", "rclone.exe", "azcopy", "azcopy.exe",
+    "nc", "ncat", "socat", "curl", "curl.exe", "wget", "wget.exe")
+    or ProcessCommandLine has_any ("aws s3 sync", "aws s3 cp",
+    "gsutil cp", "gsutil rsync", "--upload-file", " -T ",
+    "Invoke-WebRequest", "Start-BitsTransfer")
+| project TimeGenerated, DeviceName, AccountName, FileName,
+    ProcessCommandLine, InitiatingProcessFileName
+| sort by TimeGenerated desc
+
+// -- Variant 6: sign-ins to non-production apps from new sources --
+// Entry was undisclosed in Alberta, so do not assume a vector;
+// instead watch who reaches non-production at all. Successful
+// sign-ins to dev/test apps from an IP or location that account
+// has not used for that app in the window are worth review,
+// especially for accounts that also hold production access.
+SigninLogs
+| where TimeGenerated > ago(30d)
+| where ResultType == 0
+| where AppDisplayName has_any ("dev", "test", "staging", "qa", "uat", "sandbox")
+| summarize Signins = count(), FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated)
+    by UserPrincipalName, AppDisplayName, IPAddress,
+    tostring(LocationDetails.countryOrRegion)
+| sort by FirstSeen desc
