@@ -1,0 +1,155 @@
+// ============================================================================
+// Hunt: GHSA-h42g-x9f9-rgvr Nu HTML Checker unauthenticated
+//       remote code execution through a request-specified
+//       Schematron schema and the bundled Saxon engine,
+//       followed by SSH-key lateral movement
+// MITRE ATT&CK: T1190 (Exploit Public-Facing Application),
+//              T1059.004 (Command and Scripting Interpreter:
+//              Unix Shell), T1552.004 (Unsecured Credentials:
+//              Private Keys), T1021.004 (Remote Services: SSH),
+//              T1003.008 (OS Credential Dumping:
+//              /etc/passwd and /etc/shadow)
+// Data: Microsoft Defender for Endpoint - DeviceProcessEvents,
+//   DeviceFileEvents, DeviceNetworkEvents and
+//   DeviceLogonEvents; Microsoft Sentinel - Syslog for web
+//   server logs. Replace the checker process and account
+//   markers with the exact Java service name, account and
+//   hostnames your Nu HTML Checker deployment uses.
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-23-2026.html
+// Logic: W3C reset every account password after an attacker
+//   ran commands on its public HTML validator servers on
+//   December 19, 2026, moved through internal systems for
+//   about 32 hours using SSH keys and system passwords found
+//   along the way, copied the directory holding hashed
+//   account passwords, and read or copied some staff and
+//   board mailboxes. W3C detected the intrusion on December
+//   20 from an alert on an unrecognized access token. The
+//   validator runs the open-source Nu HTML Checker, which
+//   accepted a schema specified in the request and compiled
+//   it; a Schematron schema executed through the bundled
+//   Saxon engine could call Java extension functions and run
+//   system commands with no login or user interaction. The
+//   advisory is GHSA-h42g-x9f9-rgvr, CVSS 9.8, fixed in
+//   version 26.12.22 on December 22, with no CVE assigned as
+//   of December 23. The fix accepts only schemas loaded at
+//   startup, removes Schematron support, and no longer
+//   bundles Saxon. Upgrade first, treat previously exposed
+//   servers as potentially compromised, rotate every
+//   credential the checker account could read, then hunt.
+//   No IoCs are invented here.
+// ============================================================================
+
+// -- Variant 1: checker Java process spawning a shell or tools --
+// The exploit turns a validation request into system command
+// execution inside the checker service. A Java validator has
+// no routine reason to spawn a shell, download tool, archive
+// tool or network utility; any such child process on a host
+// running the checker is the finding. Tune the parent markers
+// if your service wrapper renames the Java process.
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| where InitiatingProcessFileName =~ "java"
+    or InitiatingProcessCommandLine has_any ("nu-html-checker",
+        "validator", "vnu", "saxon")
+| where FileName in~ ("sh", "bash", "dash", "zsh", "curl", "wget",
+    "nc", "ncat", "socat", "python", "python3", "perl", "ruby",
+    "tar", "zip", "ssh", "scp", "sftp", "id", "whoami", "uname")
+| project Timestamp, DeviceName, AccountName, FileName,
+    ProcessCommandLine, InitiatingProcessFileName,
+    InitiatingProcessCommandLine, InitiatingProcessAccountName
+| sort by Timestamp desc
+
+// -- Variant 2: web requests carrying Schematron or Saxon markers --
+// Where web server logs reach Sentinel, search request lines
+// and logged bodies for the exploitation fingerprints the
+// advisory establishes: a request-specified schema, Schematron
+// content and Saxon references. Parameter names vary by
+// deployment, so this hunts the content markers, not an
+// invented parameter. Legitimate schema validation can match;
+// correlate hits with Variant 1 on the same host and hour.
+Syslog
+| where TimeGenerated > ago(30d)
+| where SyslogMessage has_any ("schematron", "saxon", ".sch",
+    "GHSA-h42g-x9f9-rgvr")
+| project TimeGenerated, Computer, Facility, SeverityLevel,
+    ProcessName, SyslogMessage
+| sort by TimeGenerated desc
+
+// -- Variant 3: checker account reading keys or credential stores --
+// W3C says the attacker used SSH keys and system passwords
+// found on the validator servers, then copied the directory
+// holding hashed account passwords. Surface file activity by
+// the checker or Java process against private-key paths and
+// credential stores. Replace the account marker with your
+// checker service account; any hit needs an owner and a
+// change record, and keys read this way must be rotated.
+DeviceFileEvents
+| where Timestamp > ago(30d)
+| where InitiatingProcessFileName =~ "java"
+    or InitiatingProcessAccountName has_any ("validator", "checker",
+        "vnu", "www-data", "tomcat")
+| where FolderPath has_any ("/.ssh", "/etc/shadow", "/etc/passwd")
+    or FileName in~ ("id_rsa", "id_ed25519", "id_ecdsa", "shadow",
+        "authorized_keys", "known_hosts")
+    or FileName endswith ".pem" or FileName endswith ".key"
+| project Timestamp, DeviceName, AccountName, ActionType,
+    FileName, FolderPath, InitiatingProcessFileName,
+    InitiatingProcessCommandLine, InitiatingProcessAccountName
+| sort by Timestamp desc
+
+// -- Variant 4: outbound connections from the checker process --
+// Command execution and copied credential directories usually
+// need a way out. List network connections initiated by the
+// Java checker process, grouped by destination, and review
+// anything that is not a known schema, update or monitoring
+// endpoint. A public validator fetching arbitrary external
+// addresses, especially soon after a Variant 2 request, is
+// the pattern to escalate.
+DeviceNetworkEvents
+| where Timestamp > ago(30d)
+| where InitiatingProcessFileName =~ "java"
+    or InitiatingProcessCommandLine has_any ("nu-html-checker",
+        "validator", "vnu", "saxon")
+| summarize Connections = count(), FirstSeen = min(Timestamp),
+    LastSeen = max(Timestamp), Ports = make_set(RemotePort, 20)
+    by DeviceName, InitiatingProcessAccountName, RemoteIP,
+    RemoteUrl
+| sort by LastSeen desc
+
+// -- Variant 5: SSH logons sourced from validator hosts --
+// Lateral movement in the W3C incident ran on SSH keys and
+// system passwords found on the validator servers. List
+// successful network logons whose source is a validator host
+// or whose account is the checker service account, then
+// reconcile each destination against the small set of systems
+// a public checking service should ever reach. Replace the
+// hostname markers with your validator fleet.
+DeviceLogonEvents
+| where Timestamp > ago(30d)
+| where ActionType == "LogonSuccess"
+| where RemoteDeviceName has_any ("validator", "checker", "vnu")
+    or AccountName has_any ("validator", "checker", "vnu")
+| summarize Logons = count(), FirstSeen = min(Timestamp),
+    LastSeen = max(Timestamp),
+    Sources = make_set(RemoteDeviceName, 20),
+    SourceIps = make_set(RemoteIP, 20)
+    by DeviceName, AccountName, LogonType
+| sort by LastSeen desc
+
+// -- Variant 6: new authorized keys written on exposed hosts --
+// Stolen keys get the attacker in; a newly planted key keeps
+// them in after passwords reset. Surface creation or
+// modification of authorized_keys files across the estate in
+// the exposure window and reconcile each against a change
+// record, starting with validator hosts and every system the
+// checker account could reach. W3C revoked stolen keys and
+// tokens and reset all passwords; do the same before closing
+// any hit as benign.
+DeviceFileEvents
+| where Timestamp > ago(30d)
+| where FileName =~ "authorized_keys"
+| where ActionType in~ ("FileCreated", "FileModified")
+| project Timestamp, DeviceName, AccountName, ActionType,
+    FileName, FolderPath, InitiatingProcessFileName,
+    InitiatingProcessCommandLine, InitiatingProcessAccountName
+| sort by Timestamp desc
