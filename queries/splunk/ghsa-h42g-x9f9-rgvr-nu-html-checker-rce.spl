@@ -1,0 +1,104 @@
+// Splunk SPL equivalents for the KQL hunting queries.
+// Feed it your endpoint process and file telemetry, web
+// server access logs, network connection logs and Linux
+// authentication logs. Index, sourcetype and field names
+// shown here are examples - replace them with your own, and
+// replace the checker process, account and hostname markers
+// with the exact values your Nu HTML Checker deployment uses.
+// Same logic, same write-up.
+// W3C reset every account password after an attacker ran
+// commands on its public HTML validator servers on December
+// 19, 2026, moved internally for about 32 hours on SSH keys
+// and system passwords found along the way, copied the
+// directory holding hashed account passwords, and read or
+// copied some staff and board mailboxes. The Nu HTML Checker
+// accepted a schema specified in the request; a Schematron
+// schema run through the bundled Saxon engine could call
+// Java extension functions and run system commands with no
+// login. Advisory GHSA-h42g-x9f9-rgvr, CVSS 9.8, fixed in
+// 26.12.22 on December 22, no CVE assigned as of December 23.
+// The fix accepts only startup schemas, removes Schematron
+// support, and no longer bundles Saxon. Upgrade, treat
+// exposed servers as potentially compromised, rotate every
+// credential the checker account could read, then hunt.
+// No IoCs are invented here.
+
+// -- Variant 1: checker Java process spawning a shell or tools --
+// A Java validator has no routine reason to spawn a shell,
+// download tool, archive tool or network utility. Any such
+// child process on a checker host is the finding.
+index=endpoint earliest=-30d
+  (parent_process_name="java"
+   OR parent_process="*nu-html-checker*"
+   OR parent_process="*validator*" OR parent_process="*vnu*"
+   OR parent_process="*saxon*")
+  (process_name IN ("sh","bash","dash","zsh","curl","wget",
+    "nc","ncat","socat","python","python3","perl","ruby","tar",
+    "zip","ssh","scp","sftp","id","whoami","uname"))
+| table _time, dest, user, process_name, process,
+    parent_process_name, parent_process
+| sort - _time
+
+// -- Variant 2: web requests carrying Schematron or Saxon markers --
+// Search web request lines and logged bodies for the
+// fingerprints the advisory establishes: Schematron content
+// and Saxon references. Parameter names vary by deployment,
+// so this hunts content markers, not an invented parameter.
+// Correlate hits with Variant 1 on the same host and hour.
+index=web earliest=-30d
+  (schematron OR saxon OR "*.sch" OR "GHSA-h42g-x9f9-rgvr")
+| table _time, dest, src_ip, uri, status, user_agent
+| sort - _time
+
+// -- Variant 3: checker account reading keys or credential stores --
+// The attacker used SSH keys and system passwords found on
+// the validator servers and copied the hashed-password
+// directory. Keys read this way must be rotated.
+index=endpoint earliest=-30d
+  (parent_process_name="java"
+   OR user IN ("validator","checker","vnu","www-data","tomcat"))
+  (file_path="*/.ssh/*" OR file_path="/etc/shadow"
+   OR file_path="/etc/passwd"
+   OR file_name IN ("id_rsa","id_ed25519","id_ecdsa","shadow",
+     "authorized_keys","known_hosts")
+   OR file_name="*.pem" OR file_name="*.key")
+| table _time, dest, user, action, file_name, file_path,
+    parent_process_name, parent_process
+| sort - _time
+
+// -- Variant 4: outbound connections from the checker process --
+// List destinations the Java checker process connected to and
+// review anything that is not a known schema, update or
+// monitoring endpoint.
+index=network earliest=-30d
+  (process_name="java" OR process="*nu-html-checker*"
+   OR process="*validator*" OR process="*vnu*"
+   OR process="*saxon*")
+| stats count AS Connections, min(_time) AS FirstSeen,
+    max(_time) AS LastSeen, values(dest_port) AS Ports
+    BY dest, user, dest_ip, url
+| sort - LastSeen
+
+// -- Variant 5: SSH logons sourced from validator hosts --
+// Lateral movement ran on SSH keys and system passwords
+// found on the validator servers. Reconcile each destination
+// against the systems a public checking service should reach.
+index=auth earliest=-30d action=success
+  (src_host="*validator*" OR src_host="*checker*"
+   OR src_host="*vnu*"
+   OR user IN ("validator","checker","vnu"))
+| stats count AS Logons, min(_time) AS FirstSeen,
+    max(_time) AS LastSeen, values(src_host) AS Sources,
+    values(src_ip) AS SourceIps
+    BY dest, user, logon_type
+| sort - LastSeen
+
+// -- Variant 6: new authorized keys written on exposed hosts --
+// A planted key survives a password reset. Reconcile each
+// authorized_keys change against a change record, starting
+// with validator hosts and systems the checker could reach.
+index=endpoint earliest=-30d file_name="authorized_keys"
+  (action="created" OR action="modified")
+| table _time, dest, user, action, file_name, file_path,
+    parent_process_name, parent_process
+| sort - _time
