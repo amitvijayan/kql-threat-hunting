@@ -1,0 +1,180 @@
+// ============================================================================
+// Hunt: WebRTC checkout skimmer (KghRtc / QuickFetch)
+//       delivered through a compromised third-party
+//       analytics script, Supre, November 10 to
+//       December 24, 2026
+// MITRE ATT&CK: T1195.002 (Supply Chain Compromise:
+//              Compromise Software Supply Chain),
+//              T1056.003 (Input Capture: Web Portal
+//              Capture), T1105 (Ingress Tool Transfer),
+//              T1048 (Exfiltration Over Alternative
+//              Protocol)
+// Data: Microsoft Defender for Endpoint -
+//   DeviceNetworkEvents; Microsoft Sentinel -
+//   CommonSecurityLog (proxy, WAF, CDN or web logs
+//   forwarded in CEF) and DnsEvents. Replace the
+//   checkout path, payment-provider and third-party
+//   script markers with the exact values your store
+//   uses.
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-26-2026.html
+// Logic: Australian retailer Supre confirmed a card
+//   skimmer ran on its online checkout from November 10
+//   to December 24, 2026, potentially affecting 32,462
+//   customers. The malicious code arrived through an
+//   altered script from SkyGlue, a third-party website
+//   analytics service; Supre's own site was not directly
+//   breached. Sansec and Ohey attribute the loader to
+//   the actor tracked as KghRtc (QuickFetch), active
+//   since at least June 2026 with the WebRTC method
+//   adopted in October. The loader hijacked the
+//   browser's WebRTC video-call channel: it negotiated
+//   an encrypted session, pulled the actual skimmer over
+//   the data channel so it never appeared as a file,
+//   overlaid fake payment fields on the real Adyen
+//   fields to harvest full card numbers, expiry dates,
+//   CVVs, names, emails, phone numbers and postal
+//   addresses, then exfiltrated the data back over
+//   WebRTC. Because WebRTC is not an HTTP request,
+//   ordinary web logs and Content Security Policy
+//   connect-src rules do not see it. The code reportedly
+//   ran on roughly 30% of checkout visits. Indicators
+//   published by Dvuln are vonuti[.]com and
+//   selusogrowh[.]com. Inventory every third-party
+//   script on payment pages first, then hunt the
+//   indicators and any WebRTC channel a checkout page
+//   has no reason to open.
+// ============================================================================
+
+// -- Variant 1: published indicator domains --
+// Start with the two domains Dvuln published for this
+// campaign. Any device, proxy client or checkout
+// session resolving or connecting to either domain is
+// a finding, not a lead to baseline away. Extend the
+// list only with indicators your own vendor or
+// researcher reporting gives you.
+DeviceNetworkEvents
+| where Timestamp > ago(60d)
+| where RemoteUrl has_any ("vonuti.com",
+        "selusogrowh.com")
+| project Timestamp, DeviceName, AccountName,
+    InitiatingProcessFileName, RemoteUrl, RemoteIP,
+    RemotePort
+| sort by Timestamp desc
+
+// Same indicators in DNS telemetry, which catches
+// lookups that never became an HTTP request - exactly
+// the blind spot a WebRTC channel exploits.
+DnsEvents
+| where TimeGenerated > ago(60d)
+| where Name has_any ("vonuti.com", "selusogrowh.com")
+    or QueryName has_any ("vonuti.com",
+        "selusogrowh.com")
+| project TimeGenerated, Computer, ClientIP, Name,
+    QueryName, IPAddresses
+| sort by TimeGenerated desc
+
+// -- Variant 2: third-party scripts on checkout pages --
+// The entry point was not the store itself but an
+// altered third-party analytics script loaded on the
+// payment page. Inventory every external script domain
+// your checkout pages load, grouped by domain, and
+// reconcile each against the vendors you actually
+// contracted. An analytics or tag domain nobody owns
+// is the finding.
+CommonSecurityLog
+| where TimeGenerated > ago(60d)
+| where RequestURL has_any ("/checkout", "/payment",
+        "/pay")
+    or DestinationHostName has_any ("skyglue")
+| where RequestURL endswith ".js"
+    or Activity has_any ("script", "javascript")
+| summarize Requests = count(),
+    FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated),
+    Clients = dcount(SourceIP)
+    by DestinationHostName, RequestURL
+| sort by FirstSeen asc
+
+// -- Variant 3: new script domains first seen recently --
+// A compromised or swapped third-party script often
+// introduces a domain, path or loader the checkout
+// never called before. Surface script destinations
+// whose first appearance falls in the last 14 days
+// after a 60-day lookback, and tie each to a change
+// record or vendor notice before trusting it.
+CommonSecurityLog
+| where TimeGenerated > ago(60d)
+| where RequestURL endswith ".js"
+| summarize FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated),
+    Requests = count(), Clients = dcount(SourceIP)
+    by DestinationHostName, RequestURL
+| where FirstSeen > ago(14d)
+| sort by FirstSeen desc
+
+// -- Variant 4: browser WebRTC-style egress --
+// The skimmer and the stolen card data moved over a
+// WebRTC data channel, not HTTP. On managed devices,
+// surface browser processes opening connections on
+// the ports WebRTC signalling and media commonly use
+// (STUN/TURN 3478 and 5349) and review destinations
+// that are not your approved calling or support tools.
+// Tune the port list and browser names to your fleet;
+// a checkout page has no reason to open a video-call
+// channel at all.
+DeviceNetworkEvents
+| where Timestamp > ago(60d)
+| where InitiatingProcessFileName in~ ("chrome.exe",
+    "msedge.exe", "firefox.exe", "brave.exe",
+    "opera.exe", "safari")
+| where RemotePort in (3478, 5349)
+    or RemoteUrl has_any ("stun:", "turn:", "turns:")
+| summarize Connections = count(),
+    FirstSeen = min(Timestamp), LastSeen = max(Timestamp),
+    Ports = make_set(RemotePort, 20)
+    by DeviceName, AccountName,
+    InitiatingProcessFileName, RemoteIP, RemoteUrl
+| sort by LastSeen desc
+
+// -- Variant 5: indicator contact near payment traffic --
+// Correlate the two halves of the technique on the
+// same device: contact with a published indicator
+// domain and, within the same day, traffic to a
+// payment provider. Either alone is worth review;
+// together they match a skimmer overlaying fake fields
+// on the real payment form. Replace the payment
+// marker with your provider's domains.
+let IndicatorDevices =
+    DeviceNetworkEvents
+    | where Timestamp > ago(60d)
+    | where RemoteUrl has_any ("vonuti.com",
+            "selusogrowh.com")
+    | project DeviceName, IndicatorTime = Timestamp,
+        IndicatorUrl = RemoteUrl;
+DeviceNetworkEvents
+| where Timestamp > ago(60d)
+| where RemoteUrl has_any ("adyen", "checkout",
+        "payment")
+| join kind=inner IndicatorDevices on DeviceName
+| where abs(datetime_diff('hour', Timestamp,
+        IndicatorTime)) <= 24
+| project Timestamp, DeviceName, AccountName,
+    RemoteUrl, IndicatorTime, IndicatorUrl
+| sort by Timestamp desc
+
+// -- Variant 6: checkout script volume by day --
+// The Supre code reportedly ran on roughly 30% of
+// checkout visits, so a compromised script can hide
+// inside normal volume rather than spike. Trend daily
+// requests per third-party script domain on checkout
+// pages and investigate step changes, new referrers
+// or a script that starts loading for only a share of
+// sessions - partial coverage is consistent with a
+// loader gating on a subset of visitors.
+CommonSecurityLog
+| where TimeGenerated > ago(60d)
+| where RequestURL endswith ".js"
+| summarize Requests = count(), Clients = dcount(SourceIP)
+    by Day = bin(TimeGenerated, 1d),
+    DestinationHostName
+| sort by DestinationHostName asc, Day asc
