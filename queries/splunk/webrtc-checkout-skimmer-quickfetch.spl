@@ -1,0 +1,109 @@
+// Splunk SPL equivalents for the KQL hunting queries.
+// Feed it your proxy, WAF, CDN or web, DNS and endpoint
+// network telemetry. Index, sourcetype and field names
+// shown here are examples - replace them with your own,
+// and replace the checkout path, payment-provider and
+// third-party script markers with the exact values your
+// store uses. Same logic, same write-up.
+// Australian retailer Supre confirmed a card skimmer ran
+// on its online checkout from November 10 to December 24,
+// 2026, potentially affecting 32,462 customers. The code
+// arrived through an altered SkyGlue third-party
+// analytics script; Supre's own site was not directly
+// breached. The KghRtc (QuickFetch) loader negotiated an
+// encrypted WebRTC session, pulled the skimmer over the
+// data channel so it never appeared as a file, overlaid
+// fake payment fields on the real Adyen fields, and
+// exfiltrated card numbers, expiry dates, CVVs and
+// contact details back over WebRTC - a channel ordinary
+// web logs and Content Security Policy connect-src rules
+// do not see. It reportedly ran on roughly 30% of
+// checkout visits. Indicators published by Dvuln are
+// vonuti[.]com and selusogrowh[.]com.
+
+// -- Variant 1: published indicator domains --
+// Any client resolving or connecting to either published
+// domain is a finding. DNS catches lookups that never
+// became an HTTP request.
+index=proxy earliest=-60d
+  (url="*vonuti.com*" OR url="*selusogrowh.com*"
+   OR dest_host="*vonuti.com*"
+   OR dest_host="*selusogrowh.com*")
+| table _time, src_ip, user, url, dest_host, dest_ip,
+    dest_port
+| sort - _time
+
+index=dns earliest=-60d
+  (query="*vonuti.com*" OR query="*selusogrowh.com*")
+| table _time, src_ip, query, answer
+| sort - _time
+
+// -- Variant 2: third-party scripts on checkout pages --
+// Inventory every external script domain your checkout
+// pages load and reconcile each against contracted
+// vendors. An analytics or tag domain nobody owns is
+// the finding.
+index=web earliest=-60d
+  (url="*/checkout*" OR url="*/payment*" OR url="*/pay*"
+   OR dest_host="*skyglue*")
+  (url="*.js" OR content_type="*javascript*")
+| stats count AS Requests, min(_time) AS FirstSeen,
+    max(_time) AS LastSeen, dc(src_ip) AS Clients
+    BY dest_host, url
+| sort FirstSeen
+
+// -- Variant 3: new script domains first seen recently --
+// Surface script destinations whose first appearance in
+// a 60-day lookback falls in the last 14 days, and tie
+// each to a change record or vendor notice.
+index=web earliest=-60d url="*.js"
+| stats min(_time) AS FirstSeen, max(_time) AS LastSeen,
+    count AS Requests, dc(src_ip) AS Clients
+    BY dest_host, url
+| where FirstSeen > relative_time(now(), "-14d")
+| sort - FirstSeen
+
+// -- Variant 4: browser WebRTC-style egress --
+// Surface browser processes opening connections on
+// STUN/TURN ports 3478 and 5349 and review destinations
+// that are not approved calling or support tools. A
+// checkout page has no reason to open a video-call
+// channel.
+index=network earliest=-60d
+  (process_name IN ("chrome.exe","msedge.exe",
+    "firefox.exe","brave.exe","opera.exe","safari"))
+  (dest_port IN (3478,5349) OR url="stun:*"
+   OR url="turn:*" OR url="turns:*")
+| stats count AS Connections, min(_time) AS FirstSeen,
+    max(_time) AS LastSeen, values(dest_port) AS Ports
+    BY dest, user, process_name, dest_ip, url
+| sort - LastSeen
+
+// -- Variant 5: indicator contact near payment traffic --
+// Devices that touched a published indicator domain and
+// also generated payment-provider traffic within a day
+// match a skimmer overlaying fake fields on the real
+// payment form. Replace the payment markers with your
+// provider's domains.
+index=network earliest=-60d
+  (url="*vonuti.com*" OR url="*selusogrowh.com*"
+   OR url="*adyen*" OR url="*checkout*"
+   OR url="*payment*")
+| eval Signal=if(match(url,"vonuti|selusogrowh"),
+    "indicator","payment")
+| bin _time span=1d
+| stats values(Signal) AS Signals, count AS Events,
+    values(url) AS Urls BY _time, dest, user
+| where mvcount(Signals) > 1
+| sort - _time
+
+// -- Variant 6: checkout script volume by day --
+// Trend daily requests per third-party script domain.
+// Investigate step changes or a script loading for only
+// a share of sessions; the Supre code reportedly ran on
+// roughly 30% of checkout visits.
+index=web earliest=-60d url="*.js"
+| bin _time span=1d
+| stats count AS Requests, dc(src_ip) AS Clients
+    BY _time, dest_host
+| sort dest_host, _time
