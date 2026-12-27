@@ -1,0 +1,200 @@
+// ============================================================================
+// Hunt: LockBit 3.0 ransomware file encryption on an
+//       application server, BESCOM solar portal,
+//       December 24, 2026
+// MITRE ATT&CK: T1486 (Impact: Data Encrypted for
+//              Impact), T1048 (Exfiltration Over
+//              Alternative Protocol)
+// Data: Microsoft Defender for Endpoint -
+//   DeviceFileEvents, DeviceProcessEvents and
+//   DeviceNetworkEvents; Microsoft Sentinel -
+//   CommonSecurityLog (firewall or proxy egress
+//   forwarded in CEF). Replace the database paths,
+//   application-server names and egress thresholds
+//   with the exact values your estate uses.
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-27-2026.html
+// Logic: Bengaluru utility BESCOM reported that
+//   attackers encrypted files on the application
+//   server behind its Distributed Solar Photovoltaic
+//   (DSPV) portal between 3:00 and 3:30 p.m. local
+//   time on December 24, 2026, including its
+//   MySQL 8.0 database, renamed files with a
+//   .LockBit extension and left a ransom note
+//   indicating LockBit 3.0. The server was hosted
+//   on Microsoft Azure through a service provider;
+//   initial access is unknown, no ransom amount was
+//   disclosed and exfiltration before encryption is
+//   unconfirmed, even though police noted LockBit
+//   3.0 is associated with double-extortion tactics.
+//   Power distribution itself was not reported
+//   affected. The attribution comes from the police
+//   complaint's description of the note and file
+//   extensions, not from an attacker claim. Hunt
+//   the extension first, then the half-hour
+//   encryption burst, database files in scope, the
+//   note, and any large egress from the server in
+//   the days before encryption - and inventory
+//   vendor-managed, cloud-hosted application
+//   servers whose endpoint telemetry you may not
+//   actually be collecting.
+// ============================================================================
+
+// -- Variant 1: files renamed with a .LockBit extension --
+// The one indicator the complaint gives exactly.
+// Any file created or renamed to end in .LockBit is
+// a finding, not a lead to baseline away. Keep the
+// case-insensitive match: extension casing varies
+// between LockBit builds and reporting.
+DeviceFileEvents
+| where Timestamp > ago(30d)
+| where FileName endswith ".lockbit"
+    or PreviousFileName endswith ".lockbit"
+| project Timestamp, DeviceName, ActionType,
+    FileName, PreviousFileName, FolderPath,
+    InitiatingProcessFileName,
+    InitiatingProcessAccountName
+| sort by Timestamp desc
+
+// -- Variant 2: half-hour mass file-modification burst --
+// BESCOM's encryption window was about 30 minutes.
+// Bin file creates, renames and modifications into
+// 30-minute buckets per device and process, and
+// surface bursts spanning many folders and file
+// types. Tune the count to your servers' normal
+// batch and backup jobs, then allowlist those by
+// process and account, never by device alone.
+DeviceFileEvents
+| where Timestamp > ago(30d)
+| where ActionType in ("FileCreated", "FileRenamed",
+        "FileModified")
+| summarize FileEvents = count(),
+            DistinctFolders = dcount(FolderPath),
+            DistinctExtensions = dcount(
+                tostring(split(FileName, ".")[-1])),
+            FirstSeen = min(Timestamp),
+            LastSeen = max(Timestamp),
+            SampleFiles = make_set(FileName, 5)
+    by DeviceName, InitiatingProcessFileName,
+       InitiatingProcessAccountName,
+       bin(Timestamp, 30m)
+| where FileEvents > 500 and DistinctFolders > 10
+| sort by FileEvents desc
+
+// -- Variant 3: database files caught in the burst --
+// The encrypted set included the MySQL 8.0 database
+// behind the portal. Hunt writes and renames
+// touching database data files and dumps, and any
+// non-database process writing inside a MySQL data
+// directory. Replace the path markers with your
+// own database locations; a backup tool is the
+// expected false positive, an application server
+// account is not.
+DeviceFileEvents
+| where Timestamp > ago(30d)
+| where FileName endswith ".ibd"
+    or FileName endswith ".frm"
+    or FileName endswith ".myd"
+    or FileName endswith ".myi"
+    or FileName endswith ".sql"
+    or FolderPath has "mysql"
+| where InitiatingProcessFileName !in~
+        ("mysqld.exe", "mysqld", "mysql.exe",
+         "mysql")
+| project Timestamp, DeviceName, ActionType,
+    FileName, FolderPath,
+    InitiatingProcessFileName,
+    InitiatingProcessAccountName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// -- Variant 4: ransom note creation --
+// The complaint describes a ransom note indicating
+// LockBit 3.0 but does not publish its filename,
+// so do not hunt a guessed name. Hunt new text or
+// HTML files whose name references LockBit, and
+// the same note filename appearing across many
+// folders on one device in a short window, which
+// is how encryptors seed notes beside the data.
+DeviceFileEvents
+| where Timestamp > ago(30d)
+| where ActionType == "FileCreated"
+| where (FileName has "lockbit"
+        and (FileName endswith ".txt"
+             or FileName endswith ".html"
+             or FileName endswith ".hta"))
+    or FileName has "restore"
+| summarize Notes = count(),
+            DistinctFolders = dcount(FolderPath),
+            FirstSeen = min(Timestamp),
+            LastSeen = max(Timestamp)
+    by DeviceName, FileName,
+       InitiatingProcessFileName, bin(Timestamp, 1h)
+| where Notes > 5 or DistinctFolders > 5
+    or FileName has "lockbit"
+| sort by Notes desc
+
+// -- Variant 5: large egress before encryption --
+// Exfiltration at BESCOM is unconfirmed; this
+// variant exists because police noted LockBit 3.0
+// double-extortion tactics, so the check has to be
+// run and answered either way. Look for unusual
+// outbound volume from application and database
+// servers in the 14 days before any encryption
+// burst. Replace the server markers and byte
+// threshold with your baseline.
+CommonSecurityLog
+| where TimeGenerated > ago(30d)
+| where DeviceAction has "allow"
+    or DeviceAction has "accept"
+| where SourceHostName has_any ("app", "web",
+        "portal", "db", "mysql")
+| summarize EgressBytes = sum(SentBytes),
+            Connections = count(),
+            DistinctDestinations = dcount(
+                DestinationIP),
+            FirstSeen = min(TimeGenerated),
+            LastSeen = max(TimeGenerated)
+    by SourceHostName, DestinationIP,
+       bin(TimeGenerated, 1d)
+| where EgressBytes > 1000000000
+| sort by EgressBytes desc
+
+// Same question from the endpoint side, for estates
+// without firewall egress in Sentinel: new outbound
+// destinations contacted by server processes that
+// have no business initiating internet connections.
+DeviceNetworkEvents
+| where Timestamp > ago(30d)
+| where InitiatingProcessFileName has_any
+        ("mysqld", "java", "node", "php", "httpd",
+         "nginx", "w3wp")
+| where RemoteIPType == "Public"
+| summarize Connections = count(),
+            DistinctPorts = dcount(RemotePort),
+            FirstSeen = min(Timestamp),
+            LastSeen = max(Timestamp),
+            SampleUrls = make_set(RemoteUrl, 5)
+    by DeviceName, InitiatingProcessFileName,
+       RemoteIP
+| sort by Connections desc
+
+// -- Variant 6: who ran what on the server that day --
+// Initial access to the Azure-hosted, vendor-managed
+// server is unknown, and that hosting detail is the
+// thread investigators pull first. Once variants 1
+// to 4 name a device and a window, pivot to every
+// process and account on that server in the 72
+// hours before the burst, vendor maintenance
+// accounts included, and reconcile each against a
+// change record.
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| summarize Processes = count(),
+            DistinctAccounts = dcount(AccountName),
+            FirstSeen = min(Timestamp),
+            LastSeen = max(Timestamp),
+            SampleCommands = make_set(
+                ProcessCommandLine, 5)
+    by DeviceName, FileName, FolderPath,
+       bin(Timestamp, 1d)
+| sort by FirstSeen desc
