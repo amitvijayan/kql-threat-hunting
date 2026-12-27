@@ -1,0 +1,159 @@
+// Splunk SPL equivalents for the KQL hunting queries.
+// Feed it your endpoint file and process telemetry
+// (Sysmon or EDR) and firewall or proxy egress logs.
+// Index, sourcetype and field names shown here are
+// examples - replace them with your own, and replace
+// the database paths, application-server names and
+// egress thresholds with the exact values your
+// estate uses. Same logic, same write-up.
+// Bengaluru utility BESCOM reported that attackers
+// encrypted files on the application server behind
+// its Distributed Solar Photovoltaic (DSPV) portal
+// between 3:00 and 3:30 p.m. local time on
+// December 24, 2026, including its MySQL 8.0
+// database, renamed files with a .LockBit extension
+// and left a ransom note indicating LockBit 3.0.
+// The server was hosted on Microsoft Azure through
+// a service provider; initial access is unknown, no
+// ransom amount was disclosed and exfiltration
+// before encryption is unconfirmed, even though
+// police noted LockBit 3.0 is associated with
+// double-extortion tactics. Power distribution
+// itself was not reported affected. The attribution
+// comes from the police complaint's description of
+// the note and file extensions, not from an
+// attacker claim.
+
+// -- Variant 1: files renamed with a .LockBit extension --
+// The one indicator the complaint gives exactly.
+// Any file created or renamed to end in .LockBit is
+// a finding. Keep the match case-insensitive:
+// extension casing varies between LockBit builds
+// and reporting.
+index=endpoint earliest=-30d
+  (file_name="*.lockbit" OR file_name="*.LockBit"
+   OR target_file_name="*.lockbit"
+   OR target_file_name="*.LockBit")
+| table _time, host, action, file_name, file_path,
+    process_name, user
+| sort - _time
+
+// -- Variant 2: half-hour mass file-modification burst --
+// BESCOM's encryption window was about 30 minutes.
+// Bin file creates, renames and modifications into
+// 30-minute buckets per host and process, and
+// surface bursts spanning many folders. Tune the
+// count to your servers' normal batch and backup
+// jobs, then allowlist those by process and user,
+// never by host alone.
+index=endpoint earliest=-30d
+  (action="created" OR action="renamed"
+   OR action="modified")
+| bin _time span=30m
+| stats count AS FileEvents,
+    dc(file_path) AS DistinctPaths,
+    min(_time) AS FirstSeen, max(_time) AS LastSeen,
+    values(file_name) AS SampleFiles
+    BY host, process_name, user, _time
+| where FileEvents > 500 AND DistinctPaths > 10
+| sort - FileEvents
+
+// -- Variant 3: database files caught in the burst --
+// The encrypted set included the MySQL 8.0 database
+// behind the portal. Hunt writes and renames
+// touching database data files and dumps, and any
+// non-database process writing inside a MySQL data
+// directory. Replace the path markers with your
+// own database locations; a backup tool is the
+// expected false positive, an application server
+// account is not.
+index=endpoint earliest=-30d
+  (file_name="*.ibd" OR file_name="*.frm"
+   OR file_name="*.myd" OR file_name="*.myi"
+   OR file_name="*.sql" OR file_path="*mysql*")
+  NOT (process_name="mysqld*" OR process_name="mysql*")
+| table _time, host, action, file_name, file_path,
+    process_name, user, process_command_line
+| sort - _time
+
+// -- Variant 4: ransom note creation --
+// The complaint describes a ransom note indicating
+// LockBit 3.0 but does not publish its filename,
+// so do not hunt a guessed name. Hunt new text or
+// HTML files whose name references LockBit, and
+// the same note filename appearing across many
+// folders on one host in a short window, which is
+// how encryptors seed notes beside the data.
+index=endpoint earliest=-30d action="created"
+  ((file_name="*lockbit*"
+    AND (file_name="*.txt" OR file_name="*.html"
+         OR file_name="*.hta"))
+   OR file_name="*restore*")
+| bin _time span=1h
+| stats count AS Notes, dc(file_path) AS DistinctPaths,
+    min(_time) AS FirstSeen, max(_time) AS LastSeen
+    BY host, file_name, process_name, _time
+| where Notes > 5 OR DistinctPaths > 5
+    OR like(lower(file_name), "%lockbit%")
+| sort - Notes
+
+// -- Variant 5: large egress before encryption --
+// Exfiltration at BESCOM is unconfirmed; this
+// variant exists because police noted LockBit 3.0
+// double-extortion tactics, so the check has to be
+// run and answered either way. Look for unusual
+// outbound volume from application and database
+// servers in the days before any encryption burst.
+// Replace the server markers and byte threshold
+// with your baseline.
+index=firewall earliest=-30d
+  (action="allow" OR action="accept")
+  (src_host="*app*" OR src_host="*web*"
+   OR src_host="*portal*" OR src_host="*db*"
+   OR src_host="*mysql*")
+| bin _time span=1d
+| stats sum(bytes_out) AS EgressBytes,
+    count AS Connections,
+    min(_time) AS FirstSeen, max(_time) AS LastSeen
+    BY src_host, dest_ip, _time
+| where EgressBytes > 1000000000
+| sort - EgressBytes
+
+// Same question from the endpoint side, for estates
+// without firewall egress in Splunk: outbound
+// destinations contacted by server processes that
+// have no business initiating internet connections.
+index=endpoint earliest=-30d
+  (process_name="mysqld*" OR process_name="java*"
+   OR process_name="node*" OR process_name="php*"
+   OR process_name="httpd*" OR process_name="nginx*"
+   OR process_name="w3wp*")
+  dest_ip!="10.*" dest_ip!="172.16.*"
+  dest_ip!="172.17.*" dest_ip!="172.18.*"
+  dest_ip!="172.19.*" dest_ip!="172.2*"
+  dest_ip!="172.30.*" dest_ip!="172.31.*"
+  dest_ip!="192.168.*"
+| stats count AS Connections,
+    dc(dest_port) AS DistinctPorts,
+    min(_time) AS FirstSeen, max(_time) AS LastSeen,
+    values(url) AS SampleUrls
+    BY host, process_name, dest_ip
+| sort - Connections
+
+// -- Variant 6: who ran what on the server that day --
+// Initial access to the Azure-hosted, vendor-managed
+// server is unknown, and that hosting detail is the
+// thread investigators pull first. Once variants 1
+// to 4 name a host and a window, pivot to every
+// process and account on that server in the 72
+// hours before the burst, vendor maintenance
+// accounts included, and reconcile each against a
+// change record.
+index=endpoint earliest=-30d
+  (sourcetype="sysmon" OR sourcetype="edr:process")
+| bin _time span=1d
+| stats count AS Processes, dc(user) AS DistinctUsers,
+    min(_time) AS FirstSeen, max(_time) AS LastSeen,
+    values(process_command_line) AS SampleCommands
+    BY host, process_name, process_path, _time
+| sort - FirstSeen
