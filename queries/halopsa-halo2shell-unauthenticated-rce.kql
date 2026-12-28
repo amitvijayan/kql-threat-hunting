@@ -1,0 +1,228 @@
+// ============================================================================
+// Hunt: HaloPSA Halo2Shell unauthenticated remote
+//       code execution chain, disclosed
+//       December 27, 2026
+// MITRE ATT&CK: T1190 (Initial Access: Exploit
+//              Public-Facing Application), T1136
+//              (Persistence: Create Account), T1059
+//              (Execution: Command and Scripting
+//              Interpreter)
+// Data: Microsoft Sentinel - W3CIISLog (IIS logs
+//   from the HaloPSA server); Microsoft Defender
+//   for Endpoint - DeviceProcessEvents,
+//   DeviceFileEvents and DeviceNetworkEvents.
+//   Replace the HaloPSA host names, install paths
+//   and API path markers with the exact values
+//   your estate uses - the brief names the
+//   ticket-creation API endpoint but does not
+//   publish its exact URL path.
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-28-2026.html
+// Logic: A researcher published a working exploit
+//   chain for HaloPSA on December 27, 2026 that
+//   lets an unauthenticated attacker run code on
+//   the server, and Halo Service Solutions took
+//   its entire hosted platform offline in
+//   response. The chain, dubbed Halo2Shell,
+//   starts at the ticket-creation API endpoint,
+//   where an unsafe SQL lookup reachable without
+//   a login can be used to create an administrator
+//   API application; later stages write files and
+//   execute code through a bundled HTML-to-image
+//   tool, reaching Windows SYSTEM privileges in
+//   testing against HaloPSA 2.250.112. No CVE
+//   identifier has been assigned. Halo disclosed
+//   at 21:39 UTC on December 27, took hosted
+//   instances offline at 22:37 UTC, and said by
+//   06:25 UTC on December 28 that hosted
+//   instances were patched and back online, with
+//   files uploaded for self-hosted customers.
+//   Halo says its firewall logs show no evidence
+//   of a breach and Huntress had not observed
+//   exploitation in its partners' environments,
+//   so exploitation in the wild is unproven -
+//   self-hosted operators are the exposed
+//   population, and HaloPSA servers routinely
+//   store credentials for MSP customers' systems.
+//   Hunt the chain in order: unauthenticated
+//   ticket-API requests carrying SQL syntax, new
+//   administrator API applications, shells spawned
+//   by the web worker or the HTML-to-image tool,
+//   script or executable files written into the
+//   web root, SYSTEM shells, and outbound
+//   connections the PSA server should not make.
+// ============================================================================
+
+// -- Variant 1: unauthenticated ticket-API SQL --
+// The chain starts at the ticket-creation API
+// endpoint, where an unsafe SQL lookup is
+// reachable without a login. Hunt POSTs to
+// ticket/API paths with no authenticated user
+// whose query string carries SQL syntax. The
+// exact endpoint path is not published in the
+// brief, so replace the "ticket" and "api"
+// markers with your build's real route first,
+// then read every hit - legitimate anonymous
+// ticket submission should be rare and known.
+W3CIISLog
+| where TimeGenerated > ago(30d)
+| where csMethod == "POST"
+| where csUriStem has "ticket"
+    and csUriStem has "api"
+| where isempty(csUserName)
+    or csUserName == "-"
+| where csUriQuery has_any ("union", "select",
+        "insert", "update", "'", "--", "/*",
+        "waitfor", "xp_cmdshell")
+    or scStatus >= 500
+| project TimeGenerated, sComputerName, cIP,
+    csUriStem, csUriQuery, scStatus, csUserAgent
+| sort by TimeGenerated desc
+
+// Same endpoint without the SQL filter, binned
+// by source: a single external address probing
+// the unauthenticated ticket API repeatedly -
+// errors first, then success - is the shape of
+// chain development against your instance.
+W3CIISLog
+| where TimeGenerated > ago(30d)
+| where csUriStem has "ticket"
+    and csUriStem has "api"
+| where isempty(csUserName)
+    or csUserName == "-"
+| summarize Requests = count(),
+            Errors = countif(scStatus >= 400),
+            Successes = countif(scStatus < 300),
+            FirstSeen = min(TimeGenerated),
+            LastSeen = max(TimeGenerated),
+            SamplePaths = make_set(csUriStem, 5)
+    by sComputerName, cIP, bin(TimeGenerated, 1h)
+| where Requests > 10
+| sort by Requests desc
+
+// -- Variant 2: administrator API app creation --
+// The SQL stage is used to create an
+// administrator API application - persistence
+// that survives the patch if it is not removed.
+// Hunt successful POSTs to API/application/admin
+// routes from sources that do not normally
+// administer HaloPSA, and reconcile every
+// administrator API application that exists
+// today against a named owner. Replace the path
+// markers with your build's real admin routes.
+W3CIISLog
+| where TimeGenerated > ago(30d)
+| where csMethod in ("POST", "PUT")
+| where csUriStem has "api"
+    and csUriStem has_any ("application",
+        "admin", "integration")
+| where scStatus < 300
+| summarize Creations = count(),
+            FirstSeen = min(TimeGenerated),
+            LastSeen = max(TimeGenerated),
+            SamplePaths = make_set(csUriStem, 5),
+            SampleUsers = make_set(csUserName, 5)
+    by sComputerName, cIP
+| sort by FirstSeen desc
+
+// -- Variant 3: shells from the web worker --
+// Later stages execute code through a bundled
+// HTML-to-image tool. The tool's filename is not
+// published in the brief, so hunt the behaviour,
+// not a guessed name: command interpreters and
+// scripting hosts whose parent is the IIS worker
+// process or any process running from the
+// HaloPSA install path. Replace the path marker
+// with your install directory; an HTML-to-image
+// helper spawning a shell is never legitimate.
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| where FileName in~ ("cmd.exe", "powershell.exe",
+        "pwsh.exe", "wscript.exe", "cscript.exe",
+        "mshta.exe", "rundll32.exe", "regsvr32.exe",
+        "certutil.exe", "bitsadmin.exe")
+| where InitiatingProcessFileName =~ "w3wp.exe"
+    or InitiatingProcessFolderPath has "halo"
+    or FolderPath has "halo"
+| project Timestamp, DeviceName, AccountName,
+    FileName, ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessFolderPath,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// -- Variant 4: script files written to web root --
+// The chain writes files before executing code.
+// Hunt script, handler and executable files
+// created by the web worker or from the HaloPSA
+// path, anywhere under the web root. Legitimate
+// HaloPSA updates write files too - reconcile
+// hits against the fixed-build deployment on or
+// after December 28, 2026, and treat anything
+// outside that window as a finding.
+DeviceFileEvents
+| where Timestamp > ago(30d)
+| where ActionType == "FileCreated"
+| where FileName endswith ".aspx"
+    or FileName endswith ".ashx"
+    or FileName endswith ".asmx"
+    or FileName endswith ".dll"
+    or FileName endswith ".ps1"
+    or FileName endswith ".bat"
+    or FileName endswith ".exe"
+| where InitiatingProcessFileName =~ "w3wp.exe"
+    or InitiatingProcessFolderPath has "halo"
+    or FolderPath has "halo"
+| project Timestamp, DeviceName, FileName,
+    FolderPath, InitiatingProcessFileName,
+    InitiatingProcessAccountName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// -- Variant 5: SYSTEM shells on the PSA server --
+// Testing reached Windows SYSTEM privileges, so
+// a shell running as SYSTEM on a HaloPSA host -
+// especially one whose parent chain touches the
+// web worker or the install path - is the end
+// state of this chain. Scope DeviceName to your
+// HaloPSA servers, self-hosted test instances
+// included: the brief warns to treat every
+// instance as vulnerable until patched.
+DeviceProcessEvents
+| where Timestamp > ago(30d)
+| where AccountName =~ "system"
+    or AccountName has "nt authority"
+| where FileName in~ ("cmd.exe", "powershell.exe",
+        "pwsh.exe", "wscript.exe", "cscript.exe",
+        "mshta.exe")
+| where DeviceName has "halo"
+    or InitiatingProcessFolderPath has "halo"
+    or InitiatingProcessFileName =~ "w3wp.exe"
+| project Timestamp, DeviceName, AccountName,
+    FileName, ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessFolderPath
+| sort by Timestamp desc
+
+// -- Variant 6: outbound from the PSA server --
+// HaloPSA stores credentials for MSP customers'
+// systems, so code execution there is a route
+// into every client. Hunt new public
+// destinations contacted by the web worker or
+// processes in the HaloPSA path - credential
+// theft and staging both need egress the ticket
+// platform itself rarely does. Baseline the
+// vendor update and mail destinations first,
+// then read what is left.
+DeviceNetworkEvents
+| where Timestamp > ago(30d)
+| where InitiatingProcessFileName =~ "w3wp.exe"
+    or InitiatingProcessFolderPath has "halo"
+| where RemoteIPType == "Public"
+| summarize Connections = count(),
+            DistinctPorts = dcount(RemotePort),
+            FirstSeen = min(Timestamp),
+            LastSeen = max(Timestamp),
+            SampleUrls = make_set(RemoteUrl, 5)
+    by DeviceName, InitiatingProcessFileName,
+       RemoteIP
+| sort by FirstSeen desc
