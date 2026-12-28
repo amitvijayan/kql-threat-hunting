@@ -1,0 +1,167 @@
+// Splunk SPL equivalents for the KQL hunting queries.
+// Feed it your IIS web logs and endpoint process,
+// file and network telemetry (Sysmon or EDR).
+// Index, sourcetype and field names shown here are
+// examples - replace them with your own, and replace
+// the HaloPSA host names, install paths and API path
+// markers with the exact values your estate uses.
+// Same logic, same write-up.
+// A researcher published a working exploit chain for
+// HaloPSA on December 27, 2026 that lets an
+// unauthenticated attacker run code on the server,
+// and Halo Service Solutions took its entire hosted
+// platform offline in response. The chain, dubbed
+// Halo2Shell, starts at the ticket-creation API
+// endpoint, where an unsafe SQL lookup reachable
+// without a login can be used to create an
+// administrator API application; later stages write
+// files and execute code through a bundled
+// HTML-to-image tool, reaching Windows SYSTEM
+// privileges in testing against HaloPSA 2.250.112.
+// No CVE identifier has been assigned. Halo says its
+// firewall logs show no evidence of a breach and
+// Huntress had not observed exploitation in its
+// partners' environments, so exploitation in the
+// wild is unproven - self-hosted operators are the
+// exposed population, and HaloPSA servers routinely
+// store credentials for MSP customers' systems.
+
+// -- Variant 1: unauthenticated ticket-API SQL --
+// The chain starts at the ticket-creation API
+// endpoint, where an unsafe SQL lookup is
+// reachable without a login. Hunt POSTs to
+// ticket/API paths with no authenticated user
+// whose query string carries SQL syntax. The
+// exact endpoint path is not published in the
+// brief, so replace the
+// "ticket" and "api" markers with your build's real
+// route first, then read every hit.
+index=web earliest=-30d cs_method="POST"
+  cs_uri_stem="*ticket*" cs_uri_stem="*api*"
+  (cs_username="-" OR cs_username="")
+  (cs_uri_query="*union*" OR cs_uri_query="*select*"
+   OR cs_uri_query="*insert*" OR cs_uri_query="*'*"
+   OR cs_uri_query="*--*" OR cs_uri_query="*waitfor*"
+   OR cs_uri_query="*xp_cmdshell*" OR status>=500)
+| table _time, host, src_ip, cs_uri_stem,
+    cs_uri_query, status, cs_user_agent
+| sort - _time
+
+// Same endpoint without the SQL filter, binned by
+// source: a single external address probing the
+// unauthenticated ticket API repeatedly - errors
+// first, then success - is the shape of chain
+// development against your instance.
+index=web earliest=-30d
+  cs_uri_stem="*ticket*" cs_uri_stem="*api*"
+  (cs_username="-" OR cs_username="")
+| bin _time span=1h
+| stats count AS Requests,
+    count(eval(status>=400)) AS Errors,
+    count(eval(status<300)) AS Successes,
+    min(_time) AS FirstSeen, max(_time) AS LastSeen,
+    values(cs_uri_stem) AS SamplePaths
+    BY host, src_ip, _time
+| where Requests > 10
+| sort - Requests
+
+// -- Variant 2: administrator API app creation --
+// The SQL stage is used to create an
+// administrator API application - persistence
+// that survives the patch if it is not removed.
+// Hunt successful POSTs to API/application/admin
+// routes and reconcile
+// every administrator API application that exists
+// today against a named owner. Replace the path
+// markers with your build's real admin routes.
+index=web earliest=-30d
+  (cs_method="POST" OR cs_method="PUT")
+  cs_uri_stem="*api*"
+  (cs_uri_stem="*application*" OR cs_uri_stem="*admin*"
+   OR cs_uri_stem="*integration*")
+  status<300
+| stats count AS Creations,
+    min(_time) AS FirstSeen, max(_time) AS LastSeen,
+    values(cs_uri_stem) AS SamplePaths,
+    values(cs_username) AS SampleUsers
+    BY host, src_ip
+| sort - FirstSeen
+
+// -- Variant 3: shells from the web worker --
+// Later stages execute code through a bundled
+// HTML-to-image tool. The tool's filename is not
+// published in the brief, so hunt the behaviour,
+// not a guessed name: command interpreters whose
+// parent is the IIS worker process or any process
+// running from the HaloPSA install path. Replace
+// the path marker with your install directory.
+index=endpoint earliest=-30d
+  (process_name="cmd.exe" OR process_name="powershell.exe"
+   OR process_name="pwsh.exe" OR process_name="wscript.exe"
+   OR process_name="cscript.exe" OR process_name="mshta.exe"
+   OR process_name="rundll32.exe"
+   OR process_name="certutil.exe"
+   OR process_name="bitsadmin.exe")
+  (parent_process_name="w3wp.exe"
+   OR parent_process_path="*halo*"
+   OR process_path="*halo*")
+| table _time, host, user, process_name,
+    process_command_line, parent_process_name,
+    parent_process_path, parent_command_line
+| sort - _time
+
+// -- Variant 4: script files written to web root --
+// The chain writes files before executing code.
+// Hunt script, handler and executable files created
+// by the web worker or from the HaloPSA path.
+// Reconcile hits against the fixed-build deployment
+// on or after December 28, 2026, and treat anything
+// outside that window as a finding.
+index=endpoint earliest=-30d action="created"
+  (file_name="*.aspx" OR file_name="*.ashx"
+   OR file_name="*.asmx" OR file_name="*.dll"
+   OR file_name="*.ps1" OR file_name="*.bat"
+   OR file_name="*.exe")
+  (process_name="w3wp.exe" OR process_path="*halo*"
+   OR file_path="*halo*")
+| table _time, host, file_name, file_path,
+    process_name, user, process_command_line
+| sort - _time
+
+// -- Variant 5: SYSTEM shells on the PSA server --
+// Testing reached Windows SYSTEM privileges, so a
+// shell running as SYSTEM on a HaloPSA host -
+// especially one whose parent chain touches the
+// web worker or the install path - is the end
+// state of this chain. Scope host to your HaloPSA
+// servers, self-hosted test instances included.
+index=endpoint earliest=-30d
+  (user="*SYSTEM*" OR user="*NT AUTHORITY*")
+  (process_name="cmd.exe" OR process_name="powershell.exe"
+   OR process_name="pwsh.exe" OR process_name="wscript.exe"
+   OR process_name="cscript.exe" OR process_name="mshta.exe")
+  (host="*halo*" OR parent_process_path="*halo*"
+   OR parent_process_name="w3wp.exe")
+| table _time, host, user, process_name,
+    process_command_line, parent_process_name,
+    parent_process_path
+| sort - _time
+
+// -- Variant 6: outbound from the PSA server --
+// HaloPSA stores credentials for MSP customers'
+// systems, so code execution there is a route
+// into every client. Hunt new public
+// destinations contacted by the web worker or
+// processes in the HaloPSA path. Baseline the
+// vendor update and mail destinations first,
+// then read what is left.
+index=endpoint earliest=-30d
+  (process_name="w3wp.exe" OR process_path="*halo*")
+  dest_ip!="" NOT (dest_ip="10.*" OR dest_ip="172.16.*"
+   OR dest_ip="192.168.*")
+| stats count AS Connections,
+    dc(dest_port) AS DistinctPorts,
+    min(_time) AS FirstSeen, max(_time) AS LastSeen,
+    values(url) AS SampleUrls
+    BY host, process_name, dest_ip
+| sort - FirstSeen
