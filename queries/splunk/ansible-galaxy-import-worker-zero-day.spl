@@ -144,4 +144,3 @@ index=network earliest=-45d
     values(dest_port) AS Ports
     BY host, dest_ip, dest, process_name
 | sort Connections
-
