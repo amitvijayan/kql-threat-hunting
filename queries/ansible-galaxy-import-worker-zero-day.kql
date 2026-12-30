@@ -1,0 +1,221 @@
+// ==================================================
+// Hunt: Ansible Galaxy import-worker zero-day
+//       exposing administrator and GitHub
+//       tokens, disclosed December 28-29, 2026
+// MITRE ATT&CK: T1190 (Initial Access: Exploit
+//              Public-Facing Application),
+//              T1059.006 (Execution: Python),
+//              T1528 (Credential Access: Steal
+//              Application Access Token),
+//              T1195.002 (Initial Access: Compromise
+//              Software Supply Chain)
+// Data: Microsoft Defender for Endpoint -
+//   DeviceProcessEvents, DeviceFileEvents and
+//   DeviceNetworkEvents on the registry or
+//   import-worker host; Microsoft Sentinel -
+//   your registry import and publish logs,
+//   shown here as GalaxyImport_CL and
+//   GalaxyPublish_CL. Replace the table, field,
+//   host and path markers with the exact
+//   values your estate uses - the brief names
+//   the import worker and ansible-doc but does
+//   not publish process names, log schemas or
+//   indicators. If you only consume Galaxy,
+//   start with Variants 3 and 4 against your
+//   own collection download and publish logs.
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-30-2026.html
+// Logic: Ansible Galaxy, the public registry
+//   for Ansible roles and collections, went
+//   offline on December 26, 2026 after Lava
+//   found an attacker had run code on its
+//   production infrastructure on December 7.
+//   The flaw was in the import worker that
+//   processes every new upload: its
+//   documentation step called ansible-doc,
+//   which executed Python supplied inside an
+//   uploaded documentation fragment, with
+//   nothing separating that code from the
+//   live credentials the worker held. On
+//   December 7 the attacker uploaded 14
+//   versions of six collections in under 20
+//   minutes. In import logs Lava found
+//   secrets printed where the attacker could
+//   reach them: 31 Galaxy API tokens
+//   including tokens for 12 administrators
+//   who can publish to any namespace, 62
+//   GitHub user tokens, four administrators'
+//   password hashes, the production database
+//   and Redis passwords, an AWS key pair, the
+//   Django secret key, and the client secret
+//   of Galaxy's GitHub OAuth app. Those
+//   counts are reported by Lava and not
+//   confirmed by Red Hat; the production
+//   database totals (38,215 users, 20,432
+//   linked GitHub accounts, 6,686 API tokens)
+//   are database size, not confirmed theft,
+//   and no token misuse or collection
+//   tampering has been established.
+//   StepSecurity checked 1,026 collection
+//   versions published between December 7
+//   and the shutdown and found no malicious
+//   changes in what users would install.
+//   Red Hat disabled the documentation step
+//   on December 27, credentials were rotated
+//   and every Galaxy session was invalidated.
+//   Hunt in order: ansible-doc spawning
+//   shells or tools, secrets printed into
+//   import logs, collection publish bursts,
+//   administrator tokens publishing into
+//   namespaces they do not own, and outbound
+//   connections from the import worker.
+//   Rotate publishing tokens and revoke the
+//   Galaxy GitHub app first, then review
+//   what you downloaded or published between
+//   December 7 and 26, 2026.
+// ==================================================
+
+// -- Variant 1: ansible-doc spawning shells --
+// The documentation step should only render
+// docs. Any shell, download tool or inline
+// interpreter started by ansible-doc or the
+// import worker is code execution until
+// proven otherwise.
+DeviceProcessEvents
+| where Timestamp > ago(45d)
+| where InitiatingProcessCommandLine has_any
+    ("ansible-doc", "galaxy", "import")
+    or InitiatingProcessFileName has_any
+    ("ansible-doc", "galaxy")
+| where FileName in~ ("bash", "sh", "dash",
+    "zsh", "curl", "wget", "nc", "ncat",
+    "socat", "python", "python3", "perl",
+    "ruby", "base64", "openssl", "ssh",
+    "scp", "env", "printenv", "id", "whoami")
+| project Timestamp, DeviceName,
+    AccountName, FileName,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine,
+    InitiatingProcessAccountName
+| sort by Timestamp desc
+
+// Every child process of ansible-doc, binned
+// by child: a documentation run that suddenly
+// starts new kinds of children is the shape
+// of the December 7 execution path.
+DeviceProcessEvents
+| where Timestamp > ago(45d)
+| where InitiatingProcessCommandLine has
+    "ansible-doc"
+    or InitiatingProcessFileName has
+    "ansible-doc"
+| summarize Runs = count(),
+    FirstSeen = min(Timestamp),
+    LastSeen = max(Timestamp),
+    SampleCommandLines =
+        make_set(ProcessCommandLine, 5)
+    by DeviceName, FileName
+| sort by Runs asc
+
+// -- Variant 2: secrets in import logs --
+// Lava found live tokens and passwords
+// printed in import logs. Count log lines
+// carrying credential markers per import,
+// but project counts only - never pull the
+// secret values themselves into a hunt
+// result. Replace the table and fields with
+// your registry log schema.
+GalaxyImport_CL
+| where TimeGenerated > ago(45d)
+| where Message_s has_any ("token",
+    "password", "secret", "api_key",
+    "aws_access_key", "private_key",
+    "oauth", "authorization")
+| summarize SecretLines = count(),
+    FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated)
+    by AccountName_s, CollectionName_s,
+    Namespace_s, Version_s, SourceIP_s
+| where SecretLines > 0
+| sort by SecretLines desc
+
+// -- Variant 3: collection publish bursts --
+// The attacker uploaded 14 versions of six
+// collections in under 20 minutes. Bin
+// publishes into 20-minute windows per
+// account and flag version and collection
+// volume no normal release cadence matches.
+GalaxyPublish_CL
+| where TimeGenerated > ago(45d)
+| summarize Versions = count(),
+    Collections = dcount(CollectionName_s),
+    Namespaces = dcount(Namespace_s),
+    CollectionList =
+        make_set(CollectionName_s, 20),
+    SourceIPs = make_set(SourceIP_s, 5)
+    by AccountName_s,
+    bin(TimeGenerated, 20m)
+| where Versions >= 8 or Collections >= 4
+| sort by Versions desc
+
+// -- Variant 4: admin token, foreign namespace --
+// Twelve of the exposed tokens belonged to
+// administrators who can publish to any
+// namespace. List every namespace each
+// account published into; an administrator
+// token used outside its owner's namespaces
+// is supply-chain compromise in progress.
+GalaxyPublish_CL
+| where TimeGenerated > ago(45d)
+| where IsAdminToken_b == true
+| summarize Publishes = count(),
+    Collections = dcount(CollectionName_s),
+    FirstSeen = min(TimeGenerated),
+    LastSeen = max(TimeGenerated),
+    SourceIPs = make_set(SourceIP_s, 5)
+    by AccountName_s, Namespace_s
+| sort by Publishes asc
+
+// -- Variant 5: files written by the worker --
+// Code running in the import worker can drop
+// scripts or replace collection content.
+// Hunt script and executable files written
+// by ansible-doc or the worker outside the
+// normal import staging path.
+DeviceFileEvents
+| where Timestamp > ago(45d)
+| where InitiatingProcessCommandLine has_any
+    ("ansible-doc", "galaxy", "import")
+| where FileName endswith ".py"
+    or FileName endswith ".sh"
+    or FileName endswith ".so"
+    or FileName endswith ".yml"
+    or FileName endswith ".yaml"
+| project Timestamp, DeviceName, FileName,
+    FolderPath, ActionType,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine,
+    InitiatingProcessAccountName, SHA256
+| sort by Timestamp desc
+
+// -- Variant 6: outbound from the worker --
+// The import worker needs its database,
+// cache and object storage - not the open
+// internet. Summarize every external
+// destination its processes contacted and
+// read the rare ones first. Replace the
+// allowlist markers with your real backends.
+DeviceNetworkEvents
+| where Timestamp > ago(45d)
+| where InitiatingProcessCommandLine has_any
+    ("ansible-doc", "galaxy", "import")
+| where not(RemoteUrl has_any ("database",
+    "redis", "storage", "localhost"))
+| summarize Connections = count(),
+    FirstSeen = min(Timestamp),
+    LastSeen = max(Timestamp),
+    Ports = make_set(RemotePort, 10)
+    by DeviceName, RemoteIP, RemoteUrl,
+    InitiatingProcessFileName
+| sort by Connections asc
+
