@@ -1,0 +1,147 @@
+// Splunk SPL equivalents for the KQL hunting
+// queries. Feed it your endpoint process, file
+// and network telemetry (Sysmon or EDR) plus
+// your registry import and publish logs.
+// Index, sourcetype and field names shown here
+// are examples - replace them with your own,
+// and replace the host and path markers with
+// the exact values your estate uses. Same
+// logic, same write-up.
+// Ansible Galaxy went offline on December 26,
+// 2026 after Lava found an attacker had run
+// code on its production infrastructure on
+// December 7. The import worker's
+// documentation step called ansible-doc,
+// which executed Python supplied inside an
+// uploaded documentation fragment, with
+// nothing separating that code from the live
+// credentials the worker held. The attacker
+// uploaded 14 versions of six collections in
+// under 20 minutes. In import logs Lava found
+// 31 Galaxy API tokens including 12
+// administrator tokens, 62 GitHub user
+// tokens, four administrators' password
+// hashes, database and Redis passwords, an
+// AWS key pair, the Django secret key and
+// the GitHub OAuth client secret - reported
+// by Lava, not confirmed by Red Hat, with no
+// token misuse or collection tampering
+// established. Red Hat disabled the
+// documentation step on December 27,
+// credentials were rotated and every Galaxy
+// session was invalidated.
+
+// -- Variant 1: ansible-doc spawning shells --
+// The documentation step should only render
+// docs. Any shell, download tool or inline
+// interpreter started by ansible-doc or the
+// import worker is code execution until
+// proven otherwise.
+index=endpoint earliest=-45d
+    (parent_process="*ansible-doc*"
+     OR parent_process_command_line="*ansible-doc*"
+     OR parent_process_command_line="*galaxy*import*")
+    process_name IN ("bash","sh","dash","zsh",
+     "curl","wget","nc","ncat","socat",
+     "python","python3","perl","ruby",
+     "base64","openssl","ssh","scp","env",
+     "printenv","id","whoami")
+| table _time, host, user, process_name,
+    process_command_line, parent_process,
+    parent_process_command_line
+| sort - _time
+
+// Every child process of ansible-doc, binned
+// by child: new kinds of children are the
+// shape of the December 7 execution path.
+index=endpoint earliest=-45d
+    (parent_process="*ansible-doc*"
+     OR parent_process_command_line="*ansible-doc*")
+| stats count AS Runs, min(_time) AS FirstSeen,
+    max(_time) AS LastSeen,
+    values(process_command_line) AS SampleCommandLines
+    BY host, process_name
+| sort Runs
+
+// -- Variant 2: secrets in import logs --
+// Count log lines carrying credential markers
+// per import, but output counts only - never
+// pull the secret values themselves into a
+// hunt result.
+index=galaxy earliest=-45d sourcetype=galaxy:import
+    (message="*token*" OR message="*password*"
+     OR message="*secret*" OR message="*api_key*"
+     OR message="*aws_access_key*"
+     OR message="*private_key*"
+     OR message="*oauth*"
+     OR message="*authorization*")
+| stats count AS SecretLines,
+    min(_time) AS FirstSeen,
+    max(_time) AS LastSeen
+    BY account, collection, namespace,
+    version, src_ip
+| sort - SecretLines
+
+// -- Variant 3: collection publish bursts --
+// The attacker uploaded 14 versions of six
+// collections in under 20 minutes. Bin
+// publishes into 20-minute windows per
+// account and flag abnormal volume.
+index=galaxy earliest=-45d sourcetype=galaxy:publish
+| bin _time span=20m
+| stats count AS Versions,
+    dc(collection) AS Collections,
+    dc(namespace) AS Namespaces,
+    values(collection) AS CollectionList,
+    values(src_ip) AS SourceIPs
+    BY account, _time
+| where Versions>=8 OR Collections>=4
+| sort - Versions
+
+// -- Variant 4: admin token, foreign namespace --
+// Twelve exposed tokens belonged to
+// administrators who can publish to any
+// namespace. List every namespace each
+// administrator account published into.
+index=galaxy earliest=-45d sourcetype=galaxy:publish
+    is_admin_token=true
+| stats count AS Publishes,
+    dc(collection) AS Collections,
+    min(_time) AS FirstSeen,
+    max(_time) AS LastSeen,
+    values(src_ip) AS SourceIPs
+    BY account, namespace
+| sort Publishes
+
+// -- Variant 5: files written by the worker --
+// Hunt script and executable files written
+// by ansible-doc or the import worker.
+index=endpoint earliest=-45d
+    (parent_process_command_line="*ansible-doc*"
+     OR parent_process_command_line="*galaxy*import*")
+    (file_name="*.py" OR file_name="*.sh"
+     OR file_name="*.so" OR file_name="*.yml"
+     OR file_name="*.yaml")
+| table _time, host, file_name, file_path,
+    action, parent_process,
+    parent_process_command_line, user, sha256
+| sort - _time
+
+// -- Variant 6: outbound from the worker --
+// Summarize every external destination the
+// worker contacted and read the rare ones
+// first. Replace the allowlist markers with
+// your real database, cache and storage
+// backends.
+index=network earliest=-45d
+    (process_command_line="*ansible-doc*"
+     OR process_command_line="*galaxy*import*")
+    NOT (dest="*database*" OR dest="*redis*"
+     OR dest="*storage*" OR dest="*localhost*")
+| stats count AS Connections,
+    min(_time) AS FirstSeen,
+    max(_time) AS LastSeen,
+    values(dest_port) AS Ports
+    BY host, dest_ip, dest, process_name
+| sort Connections
+
