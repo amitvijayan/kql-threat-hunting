@@ -218,4 +218,3 @@ DeviceNetworkEvents
     by DeviceName, RemoteIP, RemoteUrl,
     InitiatingProcessFileName
 | sort by Connections asc
-
