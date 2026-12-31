@@ -1,0 +1,219 @@
+// ==================================================
+// Hunt: SynkLoader fake IT support intrusions
+//       exfiltrating with AzCopy to Azure Blob
+//       Storage, reported December 29, 2026
+// MITRE ATT&CK: T1219 (Command and Control:
+//              Remote Access Software),
+//              T1204 (Execution: User Execution),
+//              T1059.006 (Execution: Python),
+//              T1036 (Defense Evasion: Masquerading),
+//              T1567.002 (Exfiltration: Exfiltration
+//              to Cloud Storage)
+// Data: Microsoft Defender for Endpoint -
+//   DeviceProcessEvents, DeviceFileEvents and
+//   DeviceNetworkEvents. Replace the remote-
+//   support tool names in Variant 4 with the
+//   exact tools your help desk sanctions -
+//   the brief does not name the tools the
+//   callers used, so any remote-support tool
+//   outside your sanctioned list is the hunt.
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-december-31-2026.html
+// Logic: Unit 42 reported on December 29,
+//   2026 that attackers posing as IT support
+//   contacted employees through external
+//   chats and voice calls between November 20
+//   and December 10, 2026 and talked them
+//   into running remote-support tools,
+//   malicious files and shell commands.
+//   Three intrusions were confirmed at one
+//   unnamed organization, and systems at two
+//   others had contacted attacker
+//   infrastructure. The payload was variants
+//   of SynkLoader, a Python backdoor: in one
+//   intrusion a script named DefenderUpdate.bat,
+//   pulled from Azure storage, unpacked a
+//   portable Python into a randomly named
+//   nine-character folder under the user's
+//   local application data and launched the
+//   backdoor as nn.py under the legitimate
+//   pythonw.exe; in another, on December 10,
+//   a malicious installer calling itself
+//   FactAuth (wmbupd.msi) was run through
+//   msiexec.exe after the remote-support
+//   session. Exfiltration used Microsoft's
+//   own AzCopy utility with an identical
+//   command in the November 27 and December
+//   10 intrusions, sweeping subfolders for
+//   28 file extensions - Outlook mailbox
+//   archives, Office documents, database
+//   backups, QuickBooks files and AutoCAD
+//   drawings among them - limited to files
+//   modified since January 1, 2019, and
+//   uploading to attacker-controlled Azure
+//   Blob Storage. About 43.8 GB left in
+//   roughly 80 minutes in one intrusion.
+//   Attribution is low-to-medium confidence
+//   to a ransomware group or access broker,
+//   the victims are unnamed, and whether the
+//   December 10 AzCopy run transferred data
+//   is unconfirmed. Hunt in order: AzCopy
+//   run by a user, pythonw.exe running nn.py,
+//   the DefenderUpdate and FactAuth names,
+//   shells spawned by remote-support tools,
+//   and outbound connections to Azure Blob
+//   Storage from user-run tools.
+// ==================================================
+
+// -- Variant 1: AzCopy run by a user --
+// AzCopy sweeping a workstation for mailbox
+// archives, documents and backups is data
+// theft until proven otherwise. The reported
+// command filtered on 28 extensions and a
+// January 1, 2019 modified-since cutoff, so
+// flag the 2019 marker and the extension
+// families the brief names, and read every
+// AzCopy command line a non-admin ran.
+DeviceProcessEvents
+| where Timestamp > ago(45d)
+| where FileName =~ "azcopy.exe"
+    or ProcessCommandLine has "azcopy"
+| extend ExtensionSweep =
+    ProcessCommandLine has_any (".pst",
+        ".ost", ".docx", ".xlsx", ".bak",
+        ".qbw", ".dwg"),
+    Cutoff2019 =
+        ProcessCommandLine has "2019",
+    FromDownloads =
+        FolderPath has "Downloads"
+        or ProcessCommandLine has "Downloads"
+| project Timestamp, DeviceName,
+    AccountName, FileName, FolderPath,
+    ProcessCommandLine, ExtensionSweep,
+    Cutoff2019, FromDownloads,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// -- Variant 2: pythonw.exe running nn.py --
+// The backdoor ran as nn.py under the
+// legitimate pythonw.exe from a randomly
+// named nine-character folder under the
+// user's local application data. Hunt the
+// exact script name first, then any
+// pythonw.exe executing a script out of
+// AppData, which no sanctioned application
+// should need.
+DeviceProcessEvents
+| where Timestamp > ago(45d)
+| where FileName in~ ("pythonw.exe",
+        "python.exe")
+| where ProcessCommandLine has "nn.py"
+    or FolderPath has @"\AppData\Local\"
+    or ProcessCommandLine has @"\AppData\"
+| project Timestamp, DeviceName,
+    AccountName, FileName, FolderPath,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// -- Variant 3: DefenderUpdate / FactAuth --
+// The masquerade names are exact indicators
+// from the brief: DefenderUpdate.bat pulled
+// from Azure storage, and a FactAuth
+// installer (wmbupd.msi) run through
+// msiexec.exe. Any hit on these names, as a
+// process, a command line or a written
+// file, is the campaign until cleared.
+DeviceProcessEvents
+| where Timestamp > ago(45d)
+| where ProcessCommandLine has_any
+        ("DefenderUpdate.bat", "FactAuth",
+         "wmbupd.msi", "nn.py")
+    or InitiatingProcessCommandLine has_any
+        ("DefenderUpdate.bat", "FactAuth",
+         "wmbupd.msi")
+| project Timestamp, DeviceName,
+    AccountName, FileName,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+DeviceFileEvents
+| where Timestamp > ago(45d)
+| where FileName in~ ("DefenderUpdate.bat",
+        "wmbupd.msi", "nn.py")
+    or FileName has "FactAuth"
+| project Timestamp, DeviceName, FileName,
+    FolderPath, ActionType,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine,
+    InitiatingProcessAccountName, SHA256
+| sort by Timestamp desc
+
+// -- Variant 4: remote support spawns shell --
+// The callers talked employees into running
+// remote-support tools, then malicious files
+// and shell commands. A remote-support tool
+// spawning a shell, msiexec or a script
+// interpreter is a support session gone
+// wrong. Replace the tool list with the
+// exact remote-support tools in your estate,
+// sanctioned or not - the brief does not
+// name the ones the callers used.
+DeviceProcessEvents
+| where Timestamp > ago(45d)
+| where InitiatingProcessFileName has_any
+        ("remote-support-tool-marker")
+| where FileName in~ ("cmd.exe",
+        "powershell.exe", "pwsh.exe",
+        "msiexec.exe", "python.exe",
+        "pythonw.exe", "azcopy.exe",
+        "rundll32.exe", "regsvr32.exe",
+        "wscript.exe", "cscript.exe",
+        "mshta.exe", "curl.exe", "certutil.exe")
+| project Timestamp, DeviceName,
+    AccountName, FileName,
+    ProcessCommandLine,
+    InitiatingProcessFileName,
+    InitiatingProcessCommandLine
+| sort by Timestamp desc
+
+// -- Variant 5: egress to Azure Blob --
+// Both the DefenderUpdate.bat download and
+// the AzCopy upload used Azure storage.
+// Summarize connections to Azure Blob
+// endpoints by the process that made them;
+// azcopy.exe, pythonw.exe or a shell talking
+// to blob storage from a workstation is the
+// exfiltration channel, and rare storage
+// accounts deserve a read first.
+DeviceNetworkEvents
+| where Timestamp > ago(45d)
+| where RemoteUrl has "blob.core.windows.net"
+| summarize Connections = count(),
+    FirstSeen = min(Timestamp),
+    LastSeen = max(Timestamp),
+    StorageHosts = make_set(RemoteUrl, 10)
+    by DeviceName,
+    InitiatingProcessFileName,
+    InitiatingProcessAccountName
+| sort by Connections asc
+
+// -- Variant 6: daily AzCopy volume --
+// Baseline AzCopy use per device per day.
+// Most estates have none on workstations,
+// so a device that suddenly runs AzCopy -
+// let alone for the roughly 80 minutes the
+// reported 43.8 GB upload took - stands out
+// against its own history.
+DeviceProcessEvents
+| where Timestamp > ago(45d)
+| where FileName =~ "azcopy.exe"
+| summarize Runs = count(),
+    Accounts = make_set(AccountName, 5),
+    CommandLines =
+        make_set(ProcessCommandLine, 5)
+    by DeviceName, bin(Timestamp, 1d)
+| sort by Timestamp desc
