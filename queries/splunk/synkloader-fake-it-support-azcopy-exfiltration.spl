@@ -1,0 +1,155 @@
+// Splunk SPL equivalents for the KQL hunting
+// queries. Feed it your endpoint process, file
+// and network telemetry (Sysmon or EDR).
+// Index, sourcetype and field names shown here
+// are examples - replace them with your own,
+// and replace the remote-support tool marker
+// in Variant 4 with the exact tools in your
+// estate. Same logic, same write-up.
+// Unit 42 reported on December 29, 2026 that
+// attackers posing as IT support contacted
+// employees through external chats and voice
+// calls between November 20 and December 10,
+// 2026 and talked them into running
+// remote-support tools, malicious files and
+// shell commands. Three intrusions were
+// confirmed at one unnamed organization, and
+// systems at two others had contacted
+// attacker infrastructure. The payload was
+// variants of SynkLoader, a Python backdoor:
+// a script named DefenderUpdate.bat, pulled
+// from Azure storage, unpacked a portable
+// Python into a randomly named nine-character
+// folder under the user's local application
+// data and launched the backdoor as nn.py
+// under the legitimate pythonw.exe; in
+// another intrusion a FactAuth installer
+// (wmbupd.msi) was run through msiexec.exe.
+// Exfiltration used Microsoft's AzCopy with
+// an identical command in the November 27
+// and December 10 intrusions, sweeping
+// subfolders for 28 file extensions limited
+// to files modified since January 1, 2019,
+// uploading to attacker-controlled Azure
+// Blob Storage - about 43.8 GB in roughly
+// 80 minutes in one intrusion. Attribution
+// is low-to-medium confidence and whether
+// the December 10 run transferred data is
+// unconfirmed.
+
+// -- Variant 1: AzCopy run by a user --
+// AzCopy sweeping a workstation for mailbox
+// archives, documents and backups is data
+// theft until proven otherwise. Flag the
+// 2019 cutoff marker and the extension
+// families the brief names, and read every
+// AzCopy command line a non-admin ran.
+index=endpoint earliest=-45d
+    (process_name="azcopy.exe"
+     OR process_command_line="*azcopy*")
+| eval ExtensionSweep=if(
+    match(process_command_line,
+     "(?i)\.(pst|ost|docx|xlsx|bak|qbw|dwg)"),
+    1, 0),
+    Cutoff2019=if(
+    match(process_command_line, "2019"),
+    1, 0),
+    FromDownloads=if(
+    match(process_command_line,
+     "(?i)Downloads"), 1, 0)
+| table _time, host, user, process_name,
+    process_command_line, ExtensionSweep,
+    Cutoff2019, FromDownloads,
+    parent_process,
+    parent_process_command_line
+| sort - _time
+
+// -- Variant 2: pythonw.exe running nn.py --
+// The backdoor ran as nn.py under the
+// legitimate pythonw.exe from a nine-
+// character folder under local application
+// data. Hunt the exact script name first,
+// then any pythonw.exe executing a script
+// out of AppData.
+index=endpoint earliest=-45d
+    process_name IN ("pythonw.exe",
+     "python.exe")
+    (process_command_line="*nn.py*"
+     OR process_command_line="*\\AppData\\*"
+     OR process_path="*\\AppData\\Local\\*")
+| table _time, host, user, process_name,
+    process_path, process_command_line,
+    parent_process,
+    parent_process_command_line
+| sort - _time
+
+// -- Variant 3: DefenderUpdate / FactAuth --
+// The masquerade names are exact indicators
+// from the brief. Any hit on these names, as
+// a process, a command line or a written
+// file, is the campaign until cleared.
+index=endpoint earliest=-45d
+    (process_command_line="*DefenderUpdate.bat*"
+     OR process_command_line="*FactAuth*"
+     OR process_command_line="*wmbupd.msi*"
+     OR process_command_line="*nn.py*"
+     OR file_name IN ("DefenderUpdate.bat",
+        "wmbupd.msi", "nn.py"))
+| table _time, host, user, process_name,
+    process_command_line, file_name,
+    file_path, parent_process,
+    parent_process_command_line
+| sort - _time
+
+// -- Variant 4: remote support spawns shell --
+// A remote-support tool spawning a shell,
+// msiexec or a script interpreter is a
+// support session gone wrong. Replace the
+// tool marker with the exact remote-support
+// tools in your estate - the brief does not
+// name the ones the callers used.
+index=endpoint earliest=-45d
+    parent_process="*remote-support-tool-marker*"
+    process_name IN ("cmd.exe",
+     "powershell.exe", "pwsh.exe",
+     "msiexec.exe", "python.exe",
+     "pythonw.exe", "azcopy.exe",
+     "rundll32.exe", "regsvr32.exe",
+     "wscript.exe", "cscript.exe",
+     "mshta.exe", "curl.exe", "certutil.exe")
+| table _time, host, user, process_name,
+    process_command_line, parent_process,
+    parent_process_command_line
+| sort - _time
+
+// -- Variant 5: egress to Azure Blob --
+// Both the DefenderUpdate.bat download and
+// the AzCopy upload used Azure storage.
+// Summarize connections to Azure Blob
+// endpoints by process; azcopy.exe,
+// pythonw.exe or a shell talking to blob
+// storage from a workstation is the
+// exfiltration channel.
+index=endpoint earliest=-45d
+    dest="*blob.core.windows.net*"
+| stats count AS Connections,
+    min(_time) AS FirstSeen,
+    max(_time) AS LastSeen,
+    values(dest) AS StorageHosts
+    BY host, process_name, user
+| sort Connections
+
+// -- Variant 6: daily AzCopy volume --
+// Baseline AzCopy use per device per day.
+// Most estates have none on workstations,
+// so a device that suddenly runs AzCopy
+// stands out against its own history.
+index=endpoint earliest=-45d
+    process_name="azcopy.exe"
+| bin _time span=1d
+| stats count AS Runs,
+    values(user) AS Accounts,
+    values(process_command_line)
+        AS CommandLines
+    BY host, _time
+| sort - _time
