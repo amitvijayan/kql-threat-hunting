@@ -1,0 +1,112 @@
+// Splunk SPL equivalents for the KQL hunting
+// queries. Feed it your SaaS / partner-portal
+// audit logs and identity sign-in logs. Index,
+// sourcetype and field names shown here are
+// examples - replace them with your own, and
+// replace the action markers with the exact
+// values your audit source emits. Same logic,
+// same write-up.
+// Datadog confirmed on December 31, 2026 that
+// leaked credentials of one employee gave an
+// unauthorized party access to a small number
+// of Partner Network reseller and integration
+// partner accounts. An application key stored
+// in a Datadog system was used to reach partner
+// API keys, organization settings, and partner
+// user names and email addresses. Access was
+// detected December 29, partners were notified
+// from December 30, the compromised application
+// keys were revoked and the source addresses
+// blocked; no partner account modification was
+// found. How the credentials leaked and the
+// exact partner count are undisclosed. Rotate
+// every exposed key first.
+
+// -- Variant 1: one identity, many orgs, key reads --
+// Breadth across organizations is the signal:
+// one account reading API-key, application-key
+// or organization-settings objects in several
+// partner organizations.
+index=saas_audit earliest=-30d
+    (action="*api*key*" OR action="*application*key*"
+     OR action="*org*settings*" OR action="*partner*"
+     OR object_type="*api*key*")
+| stats count AS Events,
+    dc(organization) AS Organizations,
+    values(action) AS Actions,
+    min(_time) AS FirstSeen,
+    max(_time) AS LastSeen,
+    values(src_ip) AS Sources
+    BY user_id, user_name, app
+| where Organizations >= 3
+| sort - Organizations, - LastSeen
+
+// -- Variant 2: dormant application key, first use --
+// Key or partner activity from a source address
+// the account has not used in the prior 60
+// days. Confirm against partner egress ranges
+// before escalating.
+index=saas_audit earliest=-14d
+    (action="*api*key*" OR action="*application*key*"
+     OR action="*partner*")
+| where NOT [
+    search index=saas_audit earliest=-74d latest=-14d
+        (action="*api*key*"
+         OR action="*application*key*"
+         OR action="*partner*")
+    | fields user_id, src_ip
+    | format ]
+| stats count AS Events,
+    dc(organization) AS Organizations,
+    min(_time) AS FirstSeen,
+    max(_time) AS LastSeen,
+    values(action) AS Actions
+    BY user_id, user_name, app, src_ip
+| sort - LastSeen
+
+// -- Variant 3: key and settings reads, no writes --
+// Read-only access is still full credential
+// exposure. Reconcile each identity against a
+// support or change record; unexplained reads
+// mean rotate, not watch.
+index=saas_audit earliest=-30d
+    (action="*view*" OR action="*read*"
+     OR action="*list*" OR action="*get*"
+     OR action="*export*" OR action="*download*")
+    (action="*api*key*" OR action="*application*key*"
+     OR action="*organization*" OR action="*partner*"
+     OR object_type="*api*key*")
+| table _time, app, action, user_id, user_name,
+    organization, object_type, src_ip
+| sort - _time
+
+// -- Variant 4: risky employee sign-ins --
+// Entry was one employee's leaked credentials.
+// Successful risky, unfamiliar or single-factor
+// sign-ins for staff who can reach partner
+// portals, correlated with Variants 1-3. How
+// the credentials leaked is undisclosed - do
+// not assume phishing.
+index=identity earliest=-30d result="success"
+    (risk_level IN ("medium", "high")
+     OR risk_state="atRisk"
+     OR auth_requirement="singleFactorAuthentication")
+| table _time, user, app, src_ip, location,
+    risk_level, risk_state, auth_requirement
+| sort - _time
+
+// -- Variant 5: new credentials added after exposure --
+// A second, unknown credential survives
+// revoking the original. Reconcile every key,
+// credential, consent or role addition in the
+// window against the rotation you ordered.
+index=identity earliest=-30d
+    (operation="*Add service principal credentials*"
+     OR operation="*Update application*"
+     OR operation="*Consent to application*"
+     OR operation="*Add app role assignment*"
+     OR operation="*Add delegated permission grant*"
+     OR operation="*Add member to role*")
+| table _time, operation, category, result,
+    initiated_by, target_resources
+| sort - _time
