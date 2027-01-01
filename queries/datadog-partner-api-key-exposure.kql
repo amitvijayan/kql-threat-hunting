@@ -1,0 +1,164 @@
+// ==================================================
+// Hunt: Datadog leaked employee credentials
+//       exposing Partner Network API keys,
+//       confirmed December 31, 2026
+// MITRE ATT&CK: T1078.004 (Valid Accounts:
+//              Cloud Accounts),
+//              T1528 (Steal Application
+//              Access Token),
+//              T1552.004 (Unsecured
+//              Credentials: Private Keys),
+//              T1087.004 (Account Discovery:
+//              Cloud Account)
+// Data: Microsoft Sentinel / Defender -
+//   SigninLogs, CloudAppEvents and AuditLogs.
+//   Replace the application and action markers
+//   with the exact SaaS / partner-portal audit
+//   source you ingest; the brief names no log
+//   schema, event IDs or indicators, so none
+//   are invented here. If your partner portal
+//   audit lands in a custom table, keep the
+//   same grouping: one identity, many
+//   organizations, key reads.
+// Write-up: https://amitvijayan.com/journal/articles/daily-cyber-threat-brief-january-1-2027.html
+// Logic: Datadog confirmed on December 31,
+//   2026 that leaked credentials of one
+//   employee gave an unauthorized party access
+//   to accounts belonging to a small number of
+//   Partner Network resellers and integration
+//   partners. The intruder used an application
+//   key stored in a Datadog system to reach
+//   partner data including API keys,
+//   organization settings, and the names and
+//   email addresses of partner users. Datadog
+//   detected the access on December 29, began
+//   notifying partners on December 30, cut off
+//   the access, revoked the compromised
+//   application keys and blocked the IP
+//   addresses used; it found no evidence any
+//   partner account was modified. How the
+//   credentials leaked and exactly how many
+//   partners were notified are undisclosed.
+//   Hunt in order: one identity reading API or
+//   application keys across many partner
+//   organizations, first use of a dormant key,
+//   key reads with no matching change record,
+//   and risky employee sign-ins before any of
+//   it. Rotate every exposed key first - an
+//   exposed API key keeps working until it is
+//   replaced.
+// ==================================================
+
+// -- Variant 1: one identity, many orgs, key reads --
+// The reported pattern in one grouping: a
+// single account touching API-key, application-
+// key or organization-settings objects across
+// several distinct partner organizations.
+// Tune the action markers to your audit
+// source; breadth across organizations, not
+// raw volume, is the signal.
+CloudAppEvents
+| where Timestamp > ago(30d)
+| where ActionType has_any ("api key", "api_key",
+    "application key", "app key", "org settings",
+    "organization settings", "partner")
+    or ObjectType has_any ("api key", "application key")
+| summarize Events = count(),
+    Organizations = dcount(ObjectName),
+    Actions = make_set(ActionType, 20),
+    FirstSeen = min(Timestamp),
+    LastSeen = max(Timestamp),
+    Sources = make_set(IPAddress, 20)
+    by AccountId, AccountDisplayName, Application
+| where Organizations >= 3
+| sort by Organizations desc, LastSeen desc
+
+// -- Variant 2: dormant application key, first use --
+// Compare the last 14 days against a 60-day
+// baseline before it. A stored application key
+// replayed by an intruder appears as a familiar
+// key or account from an address it has never
+// used, or after a long silence. Confirm each
+// new source against partner egress ranges
+// before escalating.
+let Baseline =
+    CloudAppEvents
+    | where Timestamp between (ago(74d) .. ago(14d))
+    | where ActionType has_any ("api key", "api_key",
+        "application key", "app key", "partner")
+    | distinct AccountId, IPAddress;
+CloudAppEvents
+| where Timestamp > ago(14d)
+| where ActionType has_any ("api key", "api_key",
+    "application key", "app key", "partner")
+| join kind=leftanti Baseline on AccountId, IPAddress
+| summarize Events = count(),
+    Organizations = dcount(ObjectName),
+    FirstSeen = min(Timestamp),
+    LastSeen = max(Timestamp),
+    Actions = make_set(ActionType, 20)
+    by AccountId, AccountDisplayName, Application, IPAddress
+| sort by LastSeen desc
+
+// -- Variant 3: key and settings reads, no writes --
+// Datadog found no evidence partner accounts
+// were modified - read-only access is still
+// full credential exposure. List reads of key
+// and settings objects and reconcile each
+// identity against a support or change record;
+// an unexplained read means rotate, not watch.
+CloudAppEvents
+| where Timestamp > ago(30d)
+| where ActionType has_any ("view", "read", "list",
+    "get", "export", "download")
+| where ActionType has_any ("api key", "api_key",
+    "application key", "app key", "organization",
+    "org settings", "partner user")
+    or ObjectType has_any ("api key", "application key")
+| project Timestamp, Application, ActionType,
+    AccountId, AccountDisplayName, ObjectName,
+    ObjectType, IPAddress
+| sort by Timestamp desc
+
+// -- Variant 4: risky employee sign-ins --
+// Entry was one employee's leaked credentials.
+// Surface successful sign-ins flagged risky,
+// from unfamiliar locations, or with single-
+// factor authentication, especially for staff
+// who can reach partner or reseller portals.
+// Correlate any hit with Variants 1-3 by
+// account and time; the brief does not say how
+// the credentials leaked, so do not assume
+// phishing.
+SigninLogs
+| where TimeGenerated > ago(30d)
+| where ResultType == 0
+| where RiskLevelDuringSignIn in ("medium", "high")
+    or RiskState == "atRisk"
+    or AuthenticationRequirement == "singleFactorAuthentication"
+| project TimeGenerated, UserPrincipalName,
+    UserDisplayName, AppDisplayName, IPAddress,
+    tostring(Location), RiskLevelDuringSignIn,
+    RiskState, AuthenticationRequirement,
+    ConditionalAccessStatus
+| sort by TimeGenerated desc
+
+// -- Variant 5: new credentials added after exposure --
+// Persistence after a key exposure often means
+// a second credential the owner does not know
+// about. Surface audit events that add keys,
+// credentials, consent or role assignments in
+// the exposure window and reconcile each
+// against the rotation you ordered; an
+// unexplained new key survives revoking the
+// original one, so remove it explicitly.
+AuditLogs
+| where TimeGenerated > ago(30d)
+| where OperationName has_any ("Add service principal credentials",
+    "Update application", "Consent to application",
+    "Add app role assignment to service principal",
+    "Add delegated permission grant",
+    "Add member to role")
+| project TimeGenerated, OperationName, Category,
+    Result, InitiatedBy, TargetResources
+| sort by TimeGenerated desc
